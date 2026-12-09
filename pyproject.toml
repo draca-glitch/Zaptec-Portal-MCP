@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "zaptec-portal-mcp"
+dynamic = ["version"]
+description = "Unofficial MCP server and client for a Zaptec EV charging installation, through Zaptec's published API"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.9"
+authors = [{ name = "Mikael Wedlund" }]
+
+[project.urls]
+Repository = "https://github.com/draca-glitch/Zaptec-Portal-MCP"
+
+[project.scripts]
+zaptec = "zaptec_portal.client:main"
+zaptec-mcp = "zaptec_portal.server:main"
+
+[tool.setuptools]
+packages = ["zaptec_portal"]
+
+[tool.setuptools.dynamic]
+version = { attr = "zaptec_portal.__version__" }

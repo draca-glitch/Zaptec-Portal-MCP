@@ -1,0 +1,252 @@
+"""An in-process stand-in for the Zaptec API, speaking the documented calls the client uses:
+the token endpoint, installations, the hierarchy, chargers, charger state, archived sessions,
+the usage report and the firmware list. It answers from the made-up site in site.py.
+
+Every request is recorded in `calls`, so a test can prove what was sent and how often.
+`fail` and `token_fail` hold answers to give instead of the real one, first in first out:
+(status, headers, body)."""
+import datetime
+import http.server
+import json
+import re
+import secrets
+import threading
+import urllib.parse
+import zoneinfo
+
+import site_data
+
+USER, PASSWORD = 'styrelsen@example.com', 'correct horse battery'
+UTC = datetime.timezone.utc
+
+
+def instant(text):
+    head, fraction, zone = re.fullmatch(r'(.*?)(\.\d+)?(Z|[+-]\d\d:\d\d)?', text.strip()).groups()
+    return datetime.datetime.fromisoformat(head + (fraction or '')[:7] + ('+00:00' if zone == 'Z' else zone or ''))
+
+
+def pascal(value):
+    """The casing the live service is reported to use on most calls, where it also leaves out
+    what has no value."""
+    if isinstance(value, dict):
+        return {k[:1].upper() + k[1:]: pascal(v) for k, v in value.items() if v is not None}
+    if isinstance(value, list):
+        return [pascal(v) for v in value]
+    return value
+
+
+class Refuse(Exception):
+    def __init__(self, status, title, detail=''):
+        super().__init__(title)
+        self.status, self.title, self.detail = status, title, detail
+
+
+class StubApi:
+    def __init__(self):
+        self.site = site_data.fresh()
+        self.tokens = set()
+        self.token_ttl = 86399
+        self.calls = []               # {'method', 'path', 'query', 'ua', 'auth', 'body'}
+        self.token_calls = []         # the form of every token request, plus 'ua'
+        self.fail = []                # answers for the next calls to /api/...
+        self.token_fail = []          # answers for the next token requests
+        self.pascal = False           # answer with PascalCase keys and without the keys that have no value
+        self.list_without_zone = False   # the list of installations has no time zone, the details have it
+        self.naive_times = False      # session times without the Z
+        self.forbidden = set()        # charger ids this login may not read the state of
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), self._handler())
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
+
+    @property
+    def url(self):
+        return f'http://127.0.0.1:{self.server.server_address[1]}'
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def count(self, path):
+        return sum(1 for c in self.calls if c['path'] == path or c['path'].startswith(path + '/'))
+
+    def expire_tokens(self):
+        self.tokens.clear()
+
+    # ---------------------------------------------------------------- the calls
+    def token(self, form):
+        if form.get('grant_type') != 'password':
+            return 400, {'error': 'unsupported_grant_type', 'error_description': 'The grant type is not supported.'}
+        if form.get('username') != USER or form.get('password') != PASSWORD:
+            return 400, {'error': 'invalid_grant', 'error_description': 'The provided credentials are invalid.'}
+        token = secrets.token_urlsafe(24)
+        self.tokens.add(token)
+        return 200, {'access_token': token, 'token_type': 'Bearer', 'expires_in': self.token_ttl, 'scope': 'openid'}
+
+    def _paged(self, rows, query):
+        size = min(int(query.get('PageSize', ['50'])[0]), 100)
+        index = int(query.get('PageIndex', ['0'])[0])
+        pages = max(1, -(-len(rows) // size))
+        return {'pages': pages, 'totalCount': len(rows), 'data': rows[index * size:(index + 1) * size], 'message': None}
+
+    def _installation(self, iid):
+        for row in self.site['installations']:
+            if row['id'] == iid:
+                return row
+        raise Refuse(403, 'Forbidden', 'No access to the installation.')
+
+    def _zone(self, iid):
+        return zoneinfo.ZoneInfo(self._installation(iid)['timeZoneIanaName'])
+
+    def _session_out(self, row):
+        row = dict(row)
+        if self.naive_times:
+            for key in ('startDateTime', 'endDateTime', 'recognizedDateTime'):
+                row[key] = row[key].rstrip('Z')
+        return row
+
+    def api(self, method, path, query, body):
+        parts = path.strip('/').split('/')[1:]          # without the leading "api"
+        one = lambda name: query.get(name, [None])[0]   # noqa: E731
+        if method == 'GET' and parts == ['installation']:
+            rows = self.site['installations']
+            if self.list_without_zone:
+                rows = [{**r, 'timeZoneIanaName': None, 'timeZoneName': None} for r in rows]
+            return self._paged(rows, query)
+        if method == 'GET' and len(parts) == 2 and parts[0] == 'installation':
+            row = dict(self._installation(parts[1]))
+            if int(one('DetailLevel') or 0) & 1:
+                row['installationUsers'] = self.site['users'][parts[1]]
+            return row
+        if method == 'GET' and len(parts) == 3 and parts[0] == 'installation' and parts[2] == 'hierarchy':
+            inst = self._installation(parts[1])
+            by_id = {c['id']: c for c in self.site['chargers']}
+            circuits = [{**c, 'active': c['isActive'], 'installationId': inst['id'], 'installationName': inst['name'],
+                         'chargers': [{k: by_id[i][k] for k in ('id', 'deviceId', 'mid', 'name', 'serialNo', 'active', 'deviceType')}
+                                      for i in c['chargers'] if i in by_id]}
+                        for c in self.site['circuits'][inst['id']]]
+            return {'id': inst['id'], 'name': inst['name'], 'installationName': inst['name'], 'networkType': 4, 'circuits': circuits}
+        if method == 'GET' and parts == ['chargers']:
+            rows = [c for c in self.site['chargers'] if one('InstallationId') in (None, c['installationId'])]
+            return self._paged(rows, query)
+        if method == 'GET' and len(parts) == 3 and parts[0] == 'chargers' and parts[2] == 'state':
+            if parts[1] in self.forbidden:
+                raise Refuse(403, 'Forbidden', 'Owner or service permissions are required.')
+            if parts[1] not in self.site['states']:
+                raise Refuse(404, 'Not Found', 'Charger not found.')
+            return self.site['states'][parts[1]]
+        if method == 'GET' and parts == ['sessions', 'archived']:
+            return self._archived(query, one)
+        if method == 'POST' and parts == ['chargehistory', 'installationreport']:
+            return self._report(body)
+        if method == 'GET' and len(parts) == 3 and parts[:2] == ['chargerFirmware', 'installation']:
+            self._installation(parts[2])
+            return self.site['firmware'][parts[2]]
+        raise Refuse(404, 'Not Found', f'No such call: {method} {path}')
+
+    def _archived(self, query, one):
+        if not one('From') or not one('To'):
+            raise Refuse(400, 'Bad Request', 'from and to are required.')
+        start, end = instant(one('From')), instant(one('To'))
+        if start.tzinfo is None or end.tzinfo is None or end <= start:
+            raise Refuse(400, 'Bad Request', 'to must be after from, both with an offset.')
+        scope = [k for k in ('InstallationId', 'ChargerId', 'AuthorizedUserId') if one(k)]
+        if len(scope) != 1:
+            raise Refuse(400, 'Bad Request', 'Exactly one of installationId, chargerId or authorizedUserId is required.')
+        key = {'InstallationId': 'installationId', 'ChargerId': 'chargerId'}.get(scope[0])
+        if key is None:
+            raise Refuse(403, 'Forbidden', 'Only your own user id.')
+        if key == 'installationId':
+            self._installation(one(scope[0]))
+        rows = [s for s in self.site['sessions'] if s[key] == one(scope[0]) and start <= instant(s['endDateTime']) < end]
+        rows.sort(key=lambda s: instant(s['recognizedDateTime']), reverse=one('Order') == '1')
+        size = min(int(one('PageSize') or 50), 200)
+        offset = int((one('Cursor') or 'c0')[1:])
+        more = offset + size < len(rows)
+        return {'sessions': [self._session_out(s) for s in rows[offset:offset + size]],
+                'cursor': f'c{offset + size}' if more else None, 'hasMore': more}
+
+    def _report(self, body):
+        inst = self._installation(body.get('installationId'))
+        zone = self._zone(inst['id'])
+
+        def wall(text):
+            at = instant(text)
+            return at.replace(tzinfo=zone) if at.tzinfo is None else at
+
+        start, end = wall(body['fromDate']), wall(body['endDate'])
+        groups = {}
+        for s in self.site['sessions']:
+            if s['installationId'] != inst['id'] or s['voided'] or not start <= instant(s['endDateTime']) < end:
+                continue
+            user = s['authorizedUser']
+            name = {0: (user or {}).get('fullName') or 'Unknown', 1: s['deviceName'], 2: s['tokenName'] or 'Unknown'}[body.get('groupBy', 0)]
+            g = groups.setdefault(name, {'groupAsString': name, 'userDetails': user if body.get('groupBy', 0) == 0 else None,
+                                         'totalChargeSessionCount': 0.0, 'totalChargeSessionEnergy': 0.0, 'totalChargeSessionDuration': 0.0})
+            g['totalChargeSessionCount'] += 1
+            g['totalChargeSessionEnergy'] += s['energy']
+            g['totalChargeSessionDuration'] += (instant(s['endDateTime']) - instant(s['startDateTime'])).total_seconds() / 3600
+        return {'installationName': inst['name'], 'installationAddress': inst['address'], 'installationZipCode': inst['zipCode'],
+                'installationCity': inst['city'], 'installationTimeZone': inst['timeZoneIanaName'],
+                'groupedBy': {0: 'User', 1: 'Charger', 2: 'ChargeCardName'}[body.get('groupBy', 0)],
+                'fromdate': body['fromDate'], 'enddate': body['endDate'], 'totalUserChargerReportModel': list(groups.values())}
+
+    # ---------------------------------------------------------------- HTTP
+    def _handler(stub):  # noqa: N805
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+
+            def log_message(self, *args):
+                pass
+
+            def _spoiled(self, answer):
+                status, headers, body = (tuple(answer) + ({}, ''))[:3]
+                return self._send(status, body, headers)
+
+            def _send(self, status, body=b'', headers=()):
+                if isinstance(body, (dict, list)):
+                    body = json.dumps(pascal(body) if stub.pascal else body).encode()
+                elif isinstance(body, str):
+                    body = body.encode()
+                self.send_response(status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                for k, v in dict(headers).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _body(self):
+                return self.rfile.read(int(self.headers.get('Content-Length') or 0))
+
+            def _serve(self, method):
+                url = urllib.parse.urlsplit(self.path)
+                raw = self._body() if method == 'POST' else b''
+                ua = self.headers.get('User-Agent', '')
+                if url.path == '/oauth/token':
+                    form = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode()).items()}
+                    stub.token_calls.append({**form, 'ua': ua, 'type': self.headers.get('Content-Type', '')})
+                    if stub.token_fail:
+                        return self._spoiled(stub.token_fail.pop(0))
+                    status, answer = stub.token(form)
+                    return self._send(status, json.dumps(answer))          # OAuth answers keep their own casing
+                query = urllib.parse.parse_qs(url.query)
+                auth = self.headers.get('Authorization', '')
+                body = json.loads(raw) if raw else None
+                stub.calls.append({'method': method, 'path': url.path, 'query': query, 'ua': ua, 'auth': auth, 'body': body,
+                                   'type': self.headers.get('Content-Type', '')})
+                if stub.fail:
+                    return self._spoiled(stub.fail.pop(0))
+                if not auth.startswith('Bearer ') or auth[7:] not in stub.tokens:
+                    return self._send(401)
+                try:
+                    return self._send(200, stub.api(method, url.path, query, body))
+                except Refuse as e:
+                    return self._send(e.status, json.dumps({'type': 'about:blank', 'title': e.title, 'status': e.status, 'detail': e.detail}))
+
+            def do_GET(self):
+                self._serve('GET')
+
+            def do_POST(self):
+                self._serve('POST')
+
+        return Handler
