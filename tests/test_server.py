@@ -10,18 +10,19 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from site_data import SECRET  # noqa: E402
+from site_data import SECRET, uid  # noqa: E402
 from stub_api import PASSWORD, USER, StubApi  # noqa: E402
 from zaptec_portal import __version__, server  # noqa: E402
 
 TOOLS = ['zaptec_installations', 'zaptec_installation', 'zaptec_circuits', 'zaptec_chargers', 'zaptec_status',
-         'zaptec_charger_state', 'zaptec_sessions', 'zaptec_usage', 'zaptec_firmware']
+         'zaptec_charger_state', 'zaptec_sessions', 'zaptec_usage', 'zaptec_firmware', 'zaptec_write_log']
 EXAMPLES = {
     'zaptec_installations': {}, 'zaptec_installation': {'installation': 'garage', 'users': True},
     'zaptec_circuits': {'installation': 'garage'}, 'zaptec_chargers': {'installation': 'garage'},
     'zaptec_status': {'installation': 'garage'}, 'zaptec_charger_state': {'charger': 'P01', 'all': True},
     'zaptec_sessions': {'month': '2026-11', 'installation': 'garage', 'include_voided': True},
-    'zaptec_usage': {'month': '2026-11', 'installation': 'garage', 'by': 'card'}, 'zaptec_firmware': {'installation': 'garage'}}
+    'zaptec_usage': {'month': '2026-11', 'installation': 'garage', 'by': 'card'},
+    'zaptec_firmware': {'installation': 'garage', 'history': True}, 'zaptec_write_log': {}}
 
 
 class Base(unittest.TestCase):
@@ -46,11 +47,12 @@ class Base(unittest.TestCase):
 
 
 class ToolsTest(Base):
-    def test_the_tools_there_are_and_none_changes_anything(self):
+    def test_the_tools_there_are_and_which_only_read(self):
         tools = self.rpc('tools/list')['tools']
-        self.assertEqual([t['name'] for t in tools], TOOLS)
+        self.assertEqual(sorted(t['name'] for t in tools), sorted(TOOLS + ['zaptec_restart_charger']))
         for t in tools:
-            self.assertEqual(t['annotations'], {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
+            if t['name'] in TOOLS:
+                self.assertEqual(t['annotations'], {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
             self.assertEqual(t['inputSchema']['type'], 'object')
         self.assertEqual(sorted(EXAMPLES), sorted(TOOLS))
 
@@ -127,12 +129,153 @@ class ToolsTest(Base):
         self.assertIn('fault at their end', text)
 
 
+class RestartToolTest(Base):
+    def on(self):
+        folder = os.path.join(self.tmp.name, '.config', 'zaptec-portal')
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, 'settings.env'), 'w', encoding='utf-8') as fh:
+            fh.write('ZAPTEC_WRITES=1\nZAPTEC_VERIFY=0\n')
+        os.chmod(os.path.join(folder, 'settings.env'), 0o600)
+        server.reset()
+
+    def sent(self):
+        return [c for c in self.stub.calls if '/sendCommand/' in c['path']]
+
+    def preview(self, charger='P02'):
+        res, text = self.tool('zaptec_restart_charger', charger=charger)
+        self.assertNotIn('isError', res, text)
+        return json.loads(text)
+
+    def test_the_restart_tool_is_marked_as_one_that_changes_things(self):
+        tools = {t['name']: t for t in self.rpc('tools/list')['tools']}
+        self.assertEqual(tools['zaptec_restart_charger']['annotations'],
+                         {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
+        self.assertEqual(tools['zaptec_restart_charger']['inputSchema']['required'], ['charger'])
+        self.assertEqual([n for n, t in tools.items() if not t['annotations']['readOnlyHint']], ['zaptec_restart_charger'])
+
+    def test_while_changes_are_off_there_is_a_preview_and_no_token(self):
+        out = self.preview()
+        self.assertEqual((out['sent'], out['preview']['charger'], out['preview']['command']), (False, 'P02', 'restart'))
+        self.assertNotIn('confirm_token', out)
+        self.assertIn('ZAPTEC_WRITES=1', out['next'])
+        res, text = self.tool('zaptec_restart_charger', charger='P02', confirm_token='0123abcd')
+        self.assertTrue(res['isError'])
+        self.assertEqual(self.sent(), [])
+
+    def test_the_environment_does_not_switch_changes_on(self):
+        with mock.patch.dict(os.environ, {'ZAPTEC_WRITES': '1'}):
+            server.reset()
+            self.assertNotIn('confirm_token', self.preview())
+
+    def test_two_calls_make_one_restart(self):
+        self.on()
+        first = self.preview()
+        self.assertEqual((first['sent'], self.sent()), (False, []))
+        res, text = self.tool('zaptec_restart_charger', charger='P02', confirm_token=first['confirm_token'])
+        self.assertNotIn('isError', res, text)
+        self.assertEqual((json.loads(text)['state'], self.stub.commands), ('accepted', [(uid(102), 102)]))
+        res, text = self.tool('zaptec_restart_charger', charger='P02', confirm_token=first['confirm_token'])
+        self.assertTrue(res['isError'])
+        self.assertIn('confirm_token', text)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_a_token_is_for_the_charger_of_its_preview(self):
+        self.on()
+        token = self.preview('P02')['confirm_token']
+        res, text = self.tool('zaptec_restart_charger', charger='P04', confirm_token=token)
+        self.assertTrue(res['isError'])
+        self.assertIn('another charger', text)
+        self.assertEqual(self.sent(), [])
+        res, text = self.tool('zaptec_restart_charger', charger='ZPR000102', confirm_token=token)     # the same charger by its serial number
+        self.assertNotIn('isError', res, text)
+        self.assertEqual(self.stub.commands, [(uid(102), 102)])
+
+    def test_a_newer_preview_retires_the_older_token(self):
+        self.on()
+        old, new = self.preview()['confirm_token'], self.preview()['confirm_token']
+        self.assertNotEqual(old, new)
+        res, text = self.tool('zaptec_restart_charger', charger='P02', confirm_token=old)
+        self.assertTrue(res['isError'])
+        self.assertIn('confirm_token', text)                    # said in the words of the tool, not of the library under it
+        self.assertEqual(self.sent(), [])
+        res, text = self.tool('zaptec_restart_charger', charger='P02', confirm_token=new)
+        self.assertNotIn('isError', res, text)
+
+    def test_a_token_is_good_for_five_minutes(self):
+        self.on()
+        with mock.patch.object(server.time, 'monotonic', return_value=1000.0):
+            token = self.preview()['confirm_token']
+        with mock.patch.object(server.time, 'monotonic', return_value=1301.0):
+            res, _ = self.tool('zaptec_restart_charger', charger='P02', confirm_token=token)
+        self.assertTrue(res['isError'])
+        self.assertEqual(self.sent(), [])
+
+    def test_a_made_up_token_sends_nothing(self):
+        self.on()
+        self.preview()
+        for token in ('deadbeef', '', 5, True, ['x'], {'a': 1}):
+            with self.subTest(token=token):
+                res, _ = self.tool('zaptec_restart_charger', charger='P02', confirm_token=token)
+                self.assertTrue(res['isError'])
+        self.assertEqual(self.sent(), [])
+
+    def test_what_was_sent_can_be_read_back(self):
+        self.on()
+        self.tool('zaptec_restart_charger', charger='P02', confirm_token=self.preview()['confirm_token'])
+        res, text = self.tool('zaptec_write_log')
+        self.assertEqual([(e['state'], e['charger']) for e in json.loads(text)['entries']], [('sending', 'P02'), ('accepted', 'P02')])
+        self.assertNotIn(PASSWORD, text)
+
+    def test_the_switch_is_read_again_at_the_send(self):
+        self.on()
+        token = self.preview()['confirm_token']
+        with open(os.path.join(self.tmp.name, '.config', 'zaptec-portal', 'settings.env'), 'w', encoding='utf-8') as fh:
+            fh.write('#ZAPTEC_WRITES=1\n')
+        res, text = self.tool('zaptec_restart_charger', charger='P02', confirm_token=token)
+        self.assertTrue(res['isError'])
+        self.assertIn('ZAPTEC_WRITES=1', text)
+        self.assertEqual(self.sent(), [])
+        self.assertNotIn('confirm_token', self.preview())
+
+    def test_a_call_without_an_id_runs_nothing(self):
+        self.on()
+        token = self.preview()['confirm_token']
+        res = server.handle({'jsonrpc': '2.0', 'method': 'tools/call',
+                             'params': {'name': 'zaptec_restart_charger', 'arguments': {'charger': 'P02', 'confirm_token': token}}})
+        self.assertIsNone(res)
+        self.assertEqual(self.sent(), [])
+
+    def test_the_preview_shows_nothing_that_only_the_program_needs(self):
+        self.on()
+        out = self.preview()
+        self.assertEqual([k for k in out['preview'] if k.startswith('_')], [])
+        self.assertEqual(len(out['confirm_token']), 16)
+
+    def test_a_token_does_not_outlive_five_minutes_of_the_wall_clock_either(self):
+        self.on()
+        with mock.patch.object(server.time, 'time', return_value=5000.0):
+            token = self.preview()['confirm_token']
+        with mock.patch.object(server.time, 'time', return_value=5301.0):
+            res, _ = self.tool('zaptec_restart_charger', charger='P02', confirm_token=token)
+        self.assertTrue(res['isError'])
+        self.assertEqual(self.sent(), [])
+
+    def test_an_outcome_that_is_unknown_says_not_to_send_again(self):
+        self.on()
+        self.stub.command_answers = ['drop']
+        res, text = self.tool('zaptec_restart_charger', charger='P02', confirm_token=self.preview()['confirm_token'])
+        self.assertTrue(res['isError'])
+        self.assertIn('may or may not', text)
+        self.assertEqual(len(self.sent()), 1)
+
+
 class RpcTest(Base):
     def test_initialize(self):
         res = self.rpc('initialize', protocolVersion='2025-06-18')
         self.assertEqual((res['protocolVersion'], res['serverInfo']), ('2025-06-18', {'name': 'zaptec-portal', 'version': __version__}))
         self.assertIn('tools', res['capabilities'])
-        self.assertIn('only reads', res['instructions'])
+        self.assertIn('confirm_token', res['instructions'])
+        self.assertIn('Never confirm on your own judgment', res['instructions'])
 
     def test_ping_and_an_unknown_tool(self):
         self.assertEqual(self.rpc('ping'), {})

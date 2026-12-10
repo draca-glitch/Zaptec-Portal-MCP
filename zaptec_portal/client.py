@@ -8,10 +8,13 @@ Library:
     z.state('P01')                                 # one charger: mode, power, session energy, currents
     z.sessions(month='2026-11', installation='garage')      # finished sessions that ended in that month
     z.usage(month='2026-11', installation='garage', by='user')
+    plan = z.prepare_restart('P01')                # what a restart would do; nothing is sent
+    z.restart(plan)                                # the one call here that changes something
 
 CLI (python3 -m zaptec_portal, or the `zaptec` command when installed):
     zaptec installations | installation [name] [--users] | circuits [name] | chargers [name] | status [name]
-    zaptec state <charger> [--all] | firmware [name] | forget
+    zaptec state <charger> [--all] | firmware [name] [--history] | forget
+    zaptec restart <charger> [--send] [--wait S] | log [--limit N]
     zaptec sessions (--month YYYY-MM | --since D --until D) [--installation N | --charger C] [--limit N] [--voided]
     zaptec usage (--month YYYY-MM | --since D --until D) [--installation N] [--by user|charger|card]
 
@@ -24,22 +27,29 @@ guidelines ask for: a User-Agent that names this program, the token kept until i
 lists of installations and chargers fetched at most once an hour and kept on disk, the state of a
 charger at most once a minute, a pause between requests, waiting when the service says 429.
 
-This version only reads. Every call here may be repeated without harm, which is why a gateway
-error is tried again; a call that changes something must not go through that path.
+Everything reads, except restart(). A read may be repeated without harm, which is why a gateway
+error is tried again. The restart does not go through that path: it is switched off unless
+ZAPTEC_WRITES=1 stands in a settings file, it is written to a log before it is sent, it is sent
+once, and an answer that does not arrive is reported as unknown and never as a reason to send again.
 """
 import argparse
 import collections
+import copy
 import dataclasses
 import datetime
 import email.utils
+import errno
 import functools
 import hashlib
+import html.entities
 import http.client
 import json
 import math
 import os
 import random
 import re
+import socket
+import stat
 import sys
 import tempfile
 import time
@@ -56,6 +66,7 @@ USER_AGENT = f'Zaptec-Portal-MCP/{__version__}'
 API = 'https://api.zaptec.com'
 CONFIG_DIR = '.config/zaptec-portal'
 CACHE_DIR = '.cache/zaptec-portal'
+LOG_FILE = '.local/state/zaptec-portal/writes.jsonl'
 LOOPBACK = {'127.0.0.1', 'localhost', '::1'}
 UTC = datetime.timezone.utc
 
@@ -67,13 +78,31 @@ SESSION_PAGE = 200        # the most it gives per page of archived sessions
 MAX_SESSIONS = 5000       # sessions read for one question
 MAX_SESSION_PAGES = 60    # requests made for the sessions of one question, however little each brings
 MAX_STATUS = 60           # chargers read live for one status
-MAX_BODY = 32 * 1024 * 1024
+MAX_BODY = 8 * 1024 * 1024
+MAX_SETTINGS = 1024 * 1024          # bytes of a settings file that are read: one that is larger is no settings file
+NO_BODY = 'it has no size or no name, so it is not a plain file on a disk'
+LOG_INTERRUPTED = 'The log of changes could not be written afterwards (interrupted).'
+YES_KEYS = ('code', 'details', 'message')       # what a JSON object that says yes to a command may hold at its top
 MAX_VALUE = 300           # characters of one observation that are passed on
 RETRY_BUSY = 4            # times a 429 is waited out
 MAX_WAIT = 60.0           # a wait the service asks for that is longer than this is not sat out: the call gives up
 RETRY_GATEWAY = 3         # times a 502, 503 or 504 is tried again
 UNKNOWN_AFTER = 900.0     # a name that is not in the list makes the list be read again, if it is older than this
 YEARS = (2010, 2100)      # a time range outside these years is a slip of the pen
+VERIFY_STEP = 15.0        # seconds between two looks at a charger that was told to restart
+LOOK_LATE = 1.0           # a look that would start more than this after the wait is over is not made
+MAX_VERIFY = 600.0        # the longest a charger is watched after a restart
+LOG_TAIL = 256 * 1024     # bytes at the end of the log of changes that are read: the newest entries
+LOG_KEYS = ('at', 'user', 'event', 'id', 'charger', 'charger_id', 'device_id', 'installation', 'state', 'answer', 'error', 'waited_s')
+EARLIER_HOURS = 24        # how long the next preview mentions a restart that was sent from here
+PREVIEW_LIFE = 600.0      # seconds a preview is good for the send it describes
+NO_REASON = 'no reason given'
+LOOK_LATER = ('Do not send it again: read the state of the charger in a while, an uptime that began again says it '
+              'restarted.')
+RESTART = 102             # the command numbers are Zaptec's
+ACCEPTED = (200, 201, 202, 204)
+REJECTED = 528            # Zaptec's number for a command the charger turned down, as a status or in the answer
+FIRMWARE, UPTIME = 911, 820
 
 INSTALLATION_TYPES = {0: 'Pro', 1: 'Smart'}
 NETWORKS = {0: 'Unknown', 1: 'IT_1_Phase', 2: 'IT_3_Phase', 3: 'TN_1_Phase', 4: 'TN_3_Phase'}
@@ -97,6 +126,7 @@ HIDDEN_NAME = re.compile(r'authorizationcache|authorizationkey|chargecard|pincod
                          r'|ocppnative(url|cbid)|ocpptunnel|plugandcharge|imsi|iccid|imei|msisdn|^mac|password|secret|token|privatekey'
                          r'|nmk|npw|iothub|^dps', re.I)
 
+_TOKEN = re.compile(r'[\x21-\x7e]{1,8192}')       # a login token: visible characters, no space, no line break
 _UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.I)
 _TIME = re.compile(r'(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d)(?::(\d\d))?(?:[.,](\d+))?\s*(Z|[+-]\d\d:?\d\d)?', re.I)
 _DAY = re.compile(r'\d{4}-\d\d-\d\d')
@@ -107,22 +137,71 @@ class ZaptecError(Exception):
     pass
 
 
+class ZaptecUnconfirmed(ZaptecError):
+    """A change was sent and nothing says whether it was made. It must not be sent again on that ground."""
+
+
+class ZaptecNotSent(ZaptecError):
+    """A request that never left this machine: nothing listened at the address, or its name was not found."""
+
+
 # ---------------------------------------------------------------- configuration
+def _env_file(path):
+    """(the text of a settings file, what the system says of that file), both of the one file that
+    was opened: between two looks a name can come to stand for another file. Only a plain file is
+    read, and no more of it than a settings file can hold: a pipe may never answer, a device may
+    never end. A mark at the start that says it is UTF-8 is no part of the text, and a file with
+    bytes that stand in no text is not one."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0))
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            raise OSError(errno.EINVAL, 'it is not a plain file', path)
+        raw = b''
+        while len(raw) <= MAX_SETTINGS and (piece := os.read(fd, MAX_SETTINGS + 1 - len(raw))):
+            raw += piece
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_SETTINGS:
+        raise ValueError(f'it is larger than {MAX_SETTINGS // 1024} KiB')
+    if b'\x00' in raw:
+        raise ValueError('it is no text')
+    return raw.decode('utf-8-sig'), found
+
+
+def _env_text(path):
+    return _env_file(path)[0]
+
+
+def _env_lines(text):
+    return re.split(r'\r\n|\r|\n', text)
+
+
+def _env_pair(line):
+    """(key, value) of a KEY=value line, or None: blank lines and # comments say nothing, `export`
+    in front is allowed, matching quotes around the value are taken off."""
+    line = line.strip()
+    if not line or line.startswith('#') or '=' not in line:
+        return None
+    key, value = line.split('=', 1)
+    key, value = re.sub(r'^export\s+', '', key.strip()).strip(), value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
+        value = value[1:-1]
+    return key, value
+
+
 def read_env_file(path):
-    """KEY=value lines; blank lines and # comments skipped, optional `export `, matching quotes stripped."""
-    env = {}
-    with open(path, encoding='utf-8') as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            key, value = line.split('=', 1)
-            key = key.removeprefix('export ').strip()
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
-                value = value[1:-1]
-            env[key] = value
-    return env
+    """The settings of a file of KEY=value lines."""
+    return dict(pair for pair in map(_env_pair, _env_lines(_env_text(path))) if pair)
+
+
+def _says(text):
+    """What the text of a settings file says about the switch for changes: None for nothing, True
+    for ZAPTEC_WRITES=1 and nothing else, False for anything else. Every line that mentions the
+    switch and is no comment counts, however it is written: a line this program does not read as
+    a yes may well have been meant as a no."""
+    lines = [line for line in _env_lines(text) if 'zaptec_writes' in line.lower() and not line.lstrip().startswith('#')]
+    return all(_env_pair(line) == ('ZAPTEC_WRITES', '1') for line in lines) if lines else None
 
 
 @dataclasses.dataclass
@@ -136,6 +215,10 @@ class Config:
     list_cache: float = 3600.0     # seconds the lists of installations and chargers are kept
     state_cache: float = 60.0      # seconds the state of a charger is kept
     allow_http: bool = False
+    writes: bool = False           # changes may be sent: ZAPTEC_WRITES=1 in a settings file, never the environment
+    verify: float = 45.0           # seconds a charger is watched after a restart was accepted
+    log: str = '~/' + LOG_FILE     # every change is written here before it is sent
+    switch_files: tuple = ()       # the files ZAPTEC_WRITES is read from again whenever a change is asked for
 
     def __post_init__(self):
         parts = urllib.parse.urlsplit(self.url)
@@ -146,6 +229,11 @@ class Config:
                               'clear. Use https, or set ZAPTEC_ALLOW_HTTP=1 if that really is intended')
         self.url = self.url.rstrip('/')
         self.cache_dir = os.path.expanduser(self.cache_dir)
+        self.log = os.path.abspath(os.path.expanduser(self.log))
+        if isinstance(self.timeout, bool) or not isinstance(self.timeout, (int, float)) or not 0 < self.timeout < float('inf'):
+            raise ZaptecError('ZAPTEC_TIMEOUT is a number of seconds above zero')
+        if isinstance(self.verify, bool) or not isinstance(self.verify, (int, float)) or not 0 <= self.verify <= MAX_VERIFY:
+            raise ZaptecError(f'ZAPTEC_VERIFY is a number of seconds from 0 to {MAX_VERIFY:g}')
         if self.tz_name:
             try:
                 zoneinfo.ZoneInfo(self.tz_name)
@@ -156,7 +244,11 @@ class Config:
 def _read_optional(explicit, default):
     path = os.path.expanduser(explicit or default)
     if os.path.exists(path):
-        return path, read_env_file(path)
+        try:
+            return path, read_env_file(path)
+        except (OSError, ValueError) as e:
+            why = getattr(e, 'strerror', None) or (e.args[0] if type(e) is ValueError else type(e).__name__)
+            raise ZaptecError(f'{path} cannot be read as a settings file ({why})') from None
     if explicit:
         raise ZaptecError(f'{path} does not exist')
     return path, {}
@@ -172,10 +264,62 @@ def _seconds(values, key, default):
     return number
 
 
+def _not_plain(path):
+    """Whether a name stands for something that is not opened at all: what is no file, and what
+    the system makes up as it is read (/proc, /sys, a device)."""
+    return not stat.S_ISREG(os.stat(path).st_mode) or os.path.realpath(path).startswith(('/proc/', '/sys/', '/dev/'))
+
+
+def _unsafe(found):
+    """Why the file that was read cannot hold the switch for changes, or None; `found` is what the
+    system says of that open file (_env_file). It must be a plain file on a disk that only its
+    owner can write: what the environment or a command line can fill (a file without a name or
+    without a size) is no such file, and neither is one that somebody else can change."""
+    if not found.st_size or not found.st_nlink:
+        return NO_BODY
+    if found.st_mode & 0o022:
+        return 'others than its owner can write it (chmod go-w makes it count)'
+    if hasattr(os, 'geteuid') and found.st_uid not in (0, os.geteuid()):
+        return 'it belongs to another user'
+    return None
+
+
+def _switch(paths, ignored=None):
+    """Whether changes are switched on: ZAPTEC_WRITES=1 stands in one of these files, in one that
+    may hold it (_unsafe), and nothing in any of them says otherwise. A file that is not there
+    says nothing, and so does one that does not mention the switch. Everything else is a no,
+    wherever it stands: a file that says anything but a clean yes (_says), one that says yes and
+    may not hold it (added to `ignored` with the reason), one that cannot be read, and what is no
+    plain file on a disk. That is not opened at all. Who may write a file is asked of the file
+    the text was read from, not of its name a second time."""
+    yes = spoiled = False
+    for path in paths:
+        try:
+            if _not_plain(path):
+                spoiled = True
+                continue
+            text, found = _env_file(path)
+            said, why = _says(text), _unsafe(found)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, TypeError):
+            spoiled = True
+            continue
+        if said and why is None:
+            yes = True
+        elif said is not None:
+            spoiled = True
+            if said and ignored is not None:
+                ignored.append(f'{path}: {why}')
+    return yes and not spoiled
+
+
 def load_config(settings_file=None, secrets_file=None, environ=None):
     """Settings can be read by anyone; the secrets file holds the login and must be private to its
     owner. One private file holding everything works too. A ZAPTEC_* variable in the process
-    environment overrides both files."""
+    environment overrides both files, except the switch for changes: ZAPTEC_WRITES counts only
+    where it stands in one of the two files, and it is read from them again whenever a change is
+    asked for."""
     environ = os.environ if environ is None else environ
     home = environ.get('HOME') or os.path.expanduser('~')
     folder = os.path.join(home, CONFIG_DIR)
@@ -185,8 +329,7 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
     settings_path, settings = _read_optional(settings_file or environ.get('ZAPTEC_SETTINGS'), os.path.join(folder, 'settings.env'))
     if 'ZAPTEC_PASSWORD' in settings:
         raise ZaptecError(f'ZAPTEC_PASSWORD is in the settings file {settings_path}: move it to the secrets file {secrets_path}')
-    values = {**secrets, **settings}
-    values.update({k: v for k, v in environ.items() if k.startswith('ZAPTEC_') and v})
+    values = {**secrets, **settings, **{k: v for k, v in environ.items() if k.startswith('ZAPTEC_') and v}}
     missing = [k for k in ('ZAPTEC_USER', 'ZAPTEC_PASSWORD') if not values.get(k)]
     if missing:
         raise ZaptecError(f'{", ".join(missing)} not set (looked in the environment, {settings_path} and {secrets_path})')
@@ -195,7 +338,9 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
         tz_name=values.get('ZAPTEC_TZ', ''), timeout=_seconds(values, 'ZAPTEC_TIMEOUT', 30),
         cache_dir=values.get('ZAPTEC_CACHE_DIR') or os.path.join(home, CACHE_DIR),
         list_cache=_seconds(values, 'ZAPTEC_LIST_CACHE', 3600), state_cache=_seconds(values, 'ZAPTEC_STATE_CACHE', 60),
-        allow_http=values.get('ZAPTEC_ALLOW_HTTP') == '1')
+        allow_http=values.get('ZAPTEC_ALLOW_HTTP') == '1', writes=_switch((secrets_path, settings_path)),
+        verify=_seconds(values, 'ZAPTEC_VERIFY', 45), log=values.get('ZAPTEC_WRITE_LOG') or os.path.join(home, LOG_FILE),
+        switch_files=(secrets_path, settings_path))
 
 
 # ---------------------------------------------------------------- reading what the service sends
@@ -370,18 +515,66 @@ def time_range(month, since, until, zone):
     return start, end
 
 
-def _spellings(secret):
-    """The ways a service may say a secret back: as it is, in a form, in a URL, inside JSON; each
-    with its white space tidied, because that is how the text is searched. Longest first."""
-    forms = {secret, urllib.parse.quote_plus(secret, errors='replace'), urllib.parse.quote(secret, errors='replace'),
-             urllib.parse.quote(secret, safe='', errors='replace'), json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]}
-    return sorted({' '.join(f.split()) for f in forms} - {''}, key=len, reverse=True)
+_JSON_SHORT = {'"': '"', '\\': '\\\\', '/': '/', '\b': 'b', '\f': 'f', '\n': 'n', '\r': 'r', '\t': 't'}
+_NAMED = collections.defaultdict(list)      # a character -> the names HTML has for it, the longest first
+for _entity, _character in sorted(html.entities.html5.items(), key=lambda item: -len(item[0])):
+    _NAMED[_character].append(_entity)
+_WINDOWS = {bytes([b]).decode('cp1252'): b for b in range(0x80, 0xa0) if b not in (0x81, 0x8d, 0x8f, 0x90, 0x9d)}
+ZEROS = 16                # zeros in front of the number of an HTML entity that are still read as that entity
+SPELLED = 1 + max(max(map(len, html.entities.html5)), ZEROS + 9)       # the most characters one character takes in a spelling
+_TAG = re.compile(r'<[^<>]*>')      # no < inside: a page of nothing but < costs one pass
+_HALF_TAG = re.compile(r'<[^<>]*\Z')
+GAP = '\x00'              # stands where a tag was taken out, until the secrets have been looked for
 
 
-def _said(text, hide=()):
-    """What the service said in an answer that is not a result, in one line, without the secrets
-    in `hide`. An answer that is JSON without a message is not quoted: it may be a result after
-    all, with everything a result holds."""
+def _either_case(hexadecimal):
+    return ''.join(f'[{c.lower()}{c.upper()}]' if c.isalpha() else c for c in hexadecimal)
+
+
+def _spelled(secret, gaps=False):
+    """A pattern that finds a secret however a service writes it back, character by character and
+    in any mix: as it is, in a URL or a form (%XX of UTF-8 or Latin-1, + for a space), inside JSON
+    (\\uXXXX, \\/ and the like), in HTML (a name such as &amp; or &ouml;, a number such as &#39;
+    or &#x27;, with or without the semicolon). White space in a row counts as one or as many,
+    because the text that is searched may have been tidied. With `gaps` the pattern is for a
+    text in which GAP stands where a tag was: one may stand between any two characters, and in
+    the place of white space. None for a secret that is empty."""
+    def one(c):
+        forms = [r'[\s\x00]+' if gaps else r'\s+', r'\+', '&nbsp;?'] if c.isspace() else [re.escape(c)]
+        forms.append(''.join('%' + _either_case(f'{b:02x}') for b in c.encode('utf-8', 'surrogatepass')))
+        if 0x80 <= ord(c) <= 0xff:
+            forms.append('%' + _either_case(f'{ord(c):02x}'))
+        units = c.encode('utf-16-be', 'surrogatepass')
+        forms.append(''.join(r'\\u' + _either_case(units[i:i + 2].hex()) for i in range(0, len(units), 2)))
+        if c in _JSON_SHORT:
+            forms.append(r'\\' + _JSON_SHORT[c])
+        forms += ['&' + re.escape(name) for name in _NAMED.get(c, ())]
+        if c in _WINDOWS:                   # what a browser makes of &#128; and of %80: the byte of Windows-1252
+            forms += ['%' + _either_case(f'{_WINDOWS[c]:02x}'), f'&#0{{0,{ZEROS}}}{_WINDOWS[c]};?',
+                      f'&#[xX]0{{0,{ZEROS}}}' + _either_case(f'{_WINDOWS[c]:x}') + ';?']
+        forms += [f'&#0{{0,{ZEROS}}}{ord(c)};?', f'&#[xX]0{{0,{ZEROS}}}' + _either_case(f'{ord(c):x}') + ';?']
+        return '(?:' + '|'.join(forms) + ')'
+    def run(text):
+        out, spaced = [], False
+        for c in text:
+            out.append(one(c) + ('?' if c.isspace() and spaced else ''))
+            spaced = c.isspace()
+        return (r'\x00*' if gaps else '').join(out)
+    secret = secret.strip()
+    if not gaps:
+        return run(secret) or None
+    parts, at = [], 0
+    for tag in _TAG.finditer(secret):       # a part of the secret that looks like a tag went with the tags
+        parts += [run(secret[at:tag.start()]), f'(?:{run(tag.group())}|\\x00)']
+        at = tag.end()
+    return r'\x00*'.join(part for part in parts + [run(secret[at:])] if part) or None
+
+
+def _said(text, scrub=None):
+    """What the service said in an answer that is not a result, in one line of at most 300
+    characters. `scrub` takes the secrets out of it, and the tags of a page, before the line is
+    cut: half a secret is one no pattern finds. An answer that is JSON without a message is not
+    quoted: it may be a result after all, with everything a result holds."""
     text = text or ''
     try:
         answer, is_json = fold_keys(json.loads(text)), True
@@ -393,13 +586,12 @@ def _said(text, hide=()):
             if isinstance(answer.get(key), (str, int)) and not isinstance(answer.get(key), bool) and str(answer[key]).strip():
                 parts.append(str(answer[key]).strip())
         if isinstance(answer.get('errors'), dict):
-            parts += [f'{k}: {v}' for k, v in list(answer['errors'].items())[:5]]
+            parts += [f'{k}: {v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}'
+                      for k, v in list(answer['errors'].items())[:5]]
     said = ' '.join((': '.join(dict.fromkeys(parts)) if parts else '' if is_json else text).split())
-    for secret in hide:
-        said = said.replace(secret, '***')
-    if not parts:
-        said = ' '.join(re.sub(r'<[^>]*>', ' ', said).split())      # the tags go last: a secret may hold one
-    return said[:300] or 'no reason given'
+    if scrub:
+        return scrub(said, 300, tags=not parts) or NO_REASON
+    return (said if parts else ' '.join(_TAG.sub(' ', said).split()))[:300] or NO_REASON
 
 
 def _installation_row(r):
@@ -493,6 +685,165 @@ def _newest(observations, zone):
     return _local(max(times), zone) if times else None
 
 
+def _observed(observations, number):
+    """(value, when the charger reported it) of one observation; a charger reports a value when it
+    changes. Where the service lists the same observation more than once, the newest report counts."""
+    rows = [(o.get('value'), parse_time(o.get('at'))) for o in observations if o.get('id') == number]
+    dated = [row for row in rows if row[1] is not None]
+    return max(dated, key=lambda row: row[1]) if dated else rows[0] if rows else (None, None)
+
+
+def _restarted(before, after, sent_at):
+    """When a charger reported a new start after a restart was sent: an uptime lower than the one it
+    had reported before, reported later than that one and not before the send (by this machine's
+    clock: one that runs fast hides a restart, it does not make one up). A charger also reports its
+    uptime while it runs, so a later report alone proves nothing, and without an uptime from before
+    there is nothing to compare with."""
+    (was, was_at), (now, now_at) = _observed(before, UPTIME), _observed(after, UPTIME)
+    was, now = _number(was), _number(now)
+    if None in (was, was_at, now, now_at):
+        return None
+    return now_at if now_at > was_at and now_at >= sent_at and now < was else None
+
+
+def _shape(summary):
+    return ('offline' if summary.get('online') is False else 'online') + f', {summary.get("mode") or "mode unknown"}'
+
+
+def _command_outcome(status, text, scrub=None, whole=True):
+    """What the answer to a command says: ('accepted' | 'refused' | 'unknown', in words; for
+    accepted the words are Zaptec's answer as it came, if it said anything). Zaptec's answers
+    carry a number of their own next to the status: 200 with a yes, 528 when the charger turned
+    the command down. A yes is a status that says so together with an answer whose end arrived
+    (`whole`) and that this program knows as a yes: nothing at all or the white space of JSON, an
+    empty JSON object, or a JSON object whose numbers of that kind all say yes and that holds
+    nothing else but words (YES_KEYS). Refused is what the
+    service or the charger turned down before anything was done. Everything else is unknown, an
+    answer that cannot be read as a yes included: Zaptec's own clients report commands that were
+    answered with a fault and carried out."""
+    top, said, tidy = _top(text), _said(text, scrub), ' '.join(text.split())
+    codes = None if top is None else _codes(top)
+    word = scrub(tidy, 300) if scrub else tidy[:300]
+    if status == REJECTED or REJECTED in (codes or ()):
+        return 'refused', f'the charger refused it (Zaptec\'s code {REJECTED}): {said}'
+    if status in ACCEPTED:
+        if not whole:
+            return 'unknown', (f'Zaptec answered {status}, and the end of its answer did not arrive as HTTP marks one: the answer '
+                               f'may have broken off ({word or "nothing came"})')
+        if not text.strip(' \t\r\n'):
+            return 'accepted', ''
+        if top is None:                     # a page is shown without its tags, other JSON as it came
+            return 'unknown', (f'Zaptec answered {status} with something that is not the answer to a command '
+                               f'({(word or ascii(text[:60])) if said == NO_REASON else said})')
+        more = [k for k, v in top if k.strip().lower() not in YES_KEYS
+                or (k.strip().lower() != 'code' and v is not None and not isinstance(v, str))]
+        if not top or (codes and not more and all(c is not None and 200 <= c < 300 for c in codes)):
+            return 'accepted', word
+        if not codes:
+            return 'unknown', f'Zaptec answered {status} without the code of its own that says yes ({word})'
+        odd = next((c for c in codes if c is None or not 200 <= c < 300), 200)
+        if odd != 200:
+            return 'unknown', f'Zaptec answered {status} with its own code {"that is no number" if odd is None else odd} ({word})'
+        return 'unknown', f'Zaptec answered {status} with a yes and with more than this program knows of a yes ({word})'
+    if status == 401:
+        return 'refused', 'Zaptec did not take the login token (401): nothing was done. Make a new preview'
+    if status == 403:
+        return 'refused', f'Zaptec says this login may not do that (403): {said}. A command needs the owner or service role on the charger'
+    if status == 429:
+        return 'refused', 'Zaptec answered with too many requests (429): nothing was done, and a change is not tried again by itself'
+    if 400 <= status < 500 and status != 408:
+        return 'refused', f'Zaptec refused it ({status}): {said}'
+    return 'unknown', f'Zaptec answered {status} ({said})'
+
+
+class _Object(list):
+    """A JSON object as its pairs: a key that stands there twice is seen twice."""
+
+
+def _written(plan):
+    """A plan as it is written out, which is how two of them are compared: to Python 1 equals
+    True, and an object may answer anything when asked whether it equals another. None for a
+    plan that cannot be written out."""
+    try:
+        return json.dumps(plan, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _top(text):
+    """The pairs at the top of an answer that is a JSON object; None for any other answer."""
+    try:
+        answer = json.loads(text, object_pairs_hook=_Object)
+    except (ValueError, RecursionError):
+        return None
+    return answer if isinstance(answer, _Object) else None
+
+
+def _codes(top):
+    """Zaptec's own numbers in an answer: one for every `code` among the pairs at its top, the key
+    in any case and as often as it stands there; None in the place of one that is no whole number."""
+    def whole(v):                   # as the service wrote it: no rounding, no digits of another script
+        if isinstance(v, str) and v.strip().isascii() and v.strip().isdigit() and len(v.strip()) <= 9:
+            return int(v.strip())
+        return v if isinstance(v, int) and not isinstance(v, bool) else None
+    return [whole(v) for k, v in top if k.strip().lower() == 'code']
+
+
+def read_log(path):
+    """(the newest entries of the log of changes, oldest first; whether older ones were left unread).
+    Only a plain file is read, and only its last LOG_TAIL bytes: what the file is and how large it
+    has grown must not matter. A line that is not an entry of this program is skipped."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return [], False
+    try:
+        found = os.fstat(fd)
+        if not stat.S_ISREG(found.st_mode):
+            return [], False
+        start = max(found.st_size - LOG_TAIL, 0)
+        os.lseek(fd, start, os.SEEK_SET)
+        data = b''
+        while len(data) < LOG_TAIL:
+            more = os.read(fd, LOG_TAIL - len(data))
+            if not more:
+                break
+            data += more
+    except OSError:
+        return [], False
+    finally:
+        os.close(fd)
+    entries = []
+    for raw in data.split(b'\n')[1 if start else 0:]:      # the first piece is the end of a line that began earlier
+        try:
+            entry = json.loads(raw.decode('utf-8', 'replace'))
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get('event'), str) and isinstance(entry.get('state'), str):
+            entries.append({k: _plain(entry[k])[:MAX_VALUE] if isinstance(entry[k], str) else entry[k] for k in LOG_KEYS
+                            if isinstance(entry.get(k), str) or (not isinstance(entry.get(k), str) and _number(entry.get(k)) is not None)})
+    return entries, bool(start)
+
+
+def _earlier(entries, charger_id, now):
+    """The last restart of a charger that left from here, or may have, in the last EARLIER_HOURS:
+    {'state', 'at'}. A try that was refused or kept from leaving is none, and hides no earlier one.
+    A line that says sending with nothing after it is an outcome nobody knows."""
+    tries = {}
+    for e in entries:
+        if e.get('event') != 'restart' or e.get('charger_id') != charger_id or not isinstance(e.get('id'), str):
+            continue
+        if e['state'] == 'sending':
+            tries[e['id']] = {'state': 'unknown', 'at': e.get('at')}
+        elif e['id'] in tries:
+            tries[e['id']]['state'] = e['state']
+    for last in reversed(list(tries.values())):
+        at = parse_time(last['at'])
+        if last['state'] not in ('refused', 'not_sent') and at is not None and (now - at).total_seconds() < EARLIER_HOURS * 3600:
+            return last
+    return None
+
+
 def _session_row(r, zone):
     start, end = parse_time(r.get('startdatetime')), parse_time(r.get('enddatetime'))
     user = r.get('authorizeduser') if isinstance(r.get('authorizeduser'), dict) else {}
@@ -511,12 +862,12 @@ def _session_row(r, zone):
         'flags': flags or None})
 
 
-def _pick(rows, which, keys, what, label):
+def _pick(rows, which, keys, what, label, partial=True):
     """The one row `which` names: by one of `keys` in full, else by a part of its name."""
     wanted = _fold(which)
-    found = [r for r in rows if any(_fold(r.get(k, '')) == wanted for k in keys)]
-    if not found:
-        found = [r for r in rows if wanted and wanted in _fold(r.get('name', ''))]
+    found = [r for r in rows if wanted and any(isinstance(r.get(k), str) and _fold(r[k]) == wanted for k in keys)]
+    if not found and partial and wanted:
+        found = [r for r in rows if isinstance(r.get('name'), str) and wanted in _fold(r['name'])]
     if len(found) == 1:
         return found[0]
     names = ', '.join(label(r) for r in (found or rows)) or 'none'
@@ -527,13 +878,19 @@ def _pick(rows, which, keys, what, label):
 
 def _guarded(method):
     """What the service sends is not trusted to be well formed. Whatever goes wrong while it is
-    read leaves as a ZaptecError that says where, and not what was read: that may be a secret."""
+    read leaves as a ZaptecError that says where, and not what was read: that may be a secret.
+    An error that quotes the service leaves without the password and the login token in it."""
     @functools.wraps(method)
     def call(*args, **kwargs):
         try:
             return method(*args, **kwargs)
-        except ZaptecError:
+        except ZaptecError as e:
+            scrub = getattr(args[0], '_scrub', None) if args else None
+            if scrub and scrub(str(e)) != str(e):
+                raise type(e)(scrub(str(e))) from None
             raise
+        except MemoryError:
+            raise ZaptecError('ran out of memory while an answer of Zaptec was read: it is too large to take in') from None
         except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError, RecursionError) as e:
             frames, tb = [], e.__traceback__
             while tb:
@@ -553,18 +910,122 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class _Heard:
+    """The stream of an answer, which keeps the last line that was read from it."""
+
+    def __init__(self, stream):
+        self._stream, self.last = stream, None
+
+    def readline(self, *args):
+        self.last = self._stream.readline(*args)
+        return self.last
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+class _Answer(http.client.HTTPResponse):
+    """An answer that can say whether its end arrived. The library takes the end of the
+    connection for the end of the headers, of the size of a chunk and of what follows the last
+    chunk; here the empty line that closes them must have come."""
+
+    def begin(self):
+        self.fp = self._heard = _Heard(self.fp)
+        super().begin()
+
+    def closed_off(self):
+        """Whether the last line read was the empty one that ends the headers (asked before the
+        body is read) or, of an answer in chunks, the chunks (asked after it)."""
+        return self._heard.last in (b'\r\n', b'\n')
+
+
+class _Told:
+    """Makes the connections of a handler give answers of that kind."""
+
+    def do_open(self, http_class, req, **args):
+        def connection(*a, **kw):
+            made = http_class(*a, **kw)
+            made.response_class = _Answer
+            return made
+        return super().do_open(connection, req, **args)
+
+
+class _Http(_Told, urllib.request.HTTPHandler):
+    pass
+
+
+class _Https(_Told, urllib.request.HTTPSHandler):
+    pass
+
+
 # ---------------------------------------------------------------- the client
 class Zaptec:
     def __init__(self, config=None, clock=None, sleep=time.sleep, monotonic=time.monotonic):
         self.config = config or load_config()
         self._clock = clock or (lambda: datetime.datetime.now(UTC))
         self._sleep, self._monotonic = sleep, monotonic
-        self._opener = urllib.request.build_opener(_NoRedirect)
+        self._opener = urllib.request.build_opener(_NoRedirect, _Http, _Https)
         self._who = hashlib.sha256(f'{self.config.url}\n{self.config.user}'.encode('utf-8', 'replace')).hexdigest()[:16]
-        self._hide = _spellings(self.config.password)
         self._last = None             # when the last request was sent
         self._token = None            # (token, when it runs out)
         self._kept = {}               # what was fetched in this process: name -> (when, data)
+        self._secrets = {}            # what leaves in no error and no log line: secret -> (its pattern, until when it matters)
+        self._blank, self._blank_gaps, self._longest = None, None, 0
+        self._previews = {}           # previews of a change made here: key -> the plan as it was given, and what it was made from
+        self._keep_out(self.config.password)
+
+    def _keep_out(self, secret, until=None):
+        """From here on this secret is taken out of every text that quotes the service: the password
+        for good, a login token until it has run out."""
+        if secret in self._secrets:
+            source, kept = self._secrets[secret]
+            if kept is not None and (until is None or until > kept):
+                self._secrets[secret] = (source, until)
+            return
+        now = self._clock().timestamp()
+        self._secrets = {k: v for k, v in self._secrets.items() if v[1] is None or v[1] > now}
+        if _spelled(secret):
+            self._secrets[secret] = (_spelled(secret), until)
+        sources = sorted((v[0] for v in self._secrets.values()), key=len, reverse=True)
+        self._blank = re.compile('|'.join(f'(?:{source})' for source in sources)) if sources else None
+        gapped = sorted((_spelled(k, gaps=True) for k in self._secrets), key=len, reverse=True)
+        self._blank_gaps = re.compile('|'.join(f'(?:{source})' for source in gapped)) if gapped else None
+        self._longest = (SPELLED + 1) * max((len(k) for k in self._secrets), default=0)
+
+    def _scrub(self, text, limit=None, tags=False):
+        """A text that quotes the service or an error, without the password and without a login
+        token, however the service spelled them. With `limit`: the first `limit` characters of
+        that, for a text with its white space tidied, without searching more of a long text than
+        those characters need. With `tags`, the tags of a page are taken out as well. They go
+        after the secrets, because a secret may hold one, and the secrets are looked for once
+        more with the tags gone, because a tag may stand in the middle of one."""
+        if tags:
+            size = 4096
+            while True:
+                part = self._scrub(text, size)
+                out = _TAG.sub(GAP, part)
+                if len(part) == size:
+                    out = _HALF_TAG.sub('', out)                               # a tag the cut went through
+                out = self._blank_gaps.sub('***', out) if self._blank_gaps else out
+                out = ' '.join(out.replace(GAP, ' ').split())
+                if len(part) < size or len(out) >= limit + self._longest:      # all of it was read, or what a cut
+                    return out[:limit]                                         # may have left in halves is not shown
+                size *= 4
+        if self._blank is None:
+            return text if limit is None else text[:limit]
+        if limit is None:
+            return self._blank.sub('***', text)
+        out, size, at = [], 0, 0
+        while size < limit:
+            window = text[at:at + (limit - size) + self._longest]
+            found = self._blank.search(window)
+            if found is None:
+                out.append(window)
+                break
+            out += [window[:found.start()], '***']
+            size += found.start() + 3
+            at += found.end()
+        return ''.join(out)[:limit]
 
     # ---- what is kept on disk: the token and what the service asks not to be fetched often
     def _path(self, name):
@@ -612,11 +1073,12 @@ class Zaptec:
         except OSError:
             pass
 
-    def _cached(self, name, ttl, fetch):
-        """(data, when it was fetched as seconds since 1970): from this process, from disk, or fetched now."""
+    def _cached(self, name, ttl, fetch, fresh=False):
+        """(data, when it was fetched as seconds since 1970): from this process, from disk, or fetched
+        now. With fresh what is kept is not looked at."""
         now = self._clock().timestamp()
-        at, data = self._kept.get(name, (None, None))
-        if at is None:
+        at, data = (None, None) if fresh else self._kept.get(name, (None, None))
+        if at is None and not fresh:
             kept = self._load(name)
             if kept and isinstance(kept.get('at'), (int, float)) and 'data' in kept:
                 at, data = kept['at'], kept['data']
@@ -631,16 +1093,18 @@ class Zaptec:
 
     # ---- HTTP
     def _exchange(self, method, path, query=None, data=None, content_type=None, token=None):
-        """One request, no sooner than MIN_GAP after the one before: (status, headers, text)."""
+        """One request, no sooner than MIN_GAP after the one before: (status, headers, text,
+        framed). Framed says the service marked where its answer ends, with a length or in chunks
+        as the HTTP library read that, and that the end arrived: the empty line after the headers,
+        the whole length, the line that closes the chunks. An answer without that ends where the
+        connection does, and may have been longer."""
         url = self.config.url + path + ('?' + urllib.parse.urlencode(query) if query else '')
         headers = {'User-Agent': USER_AGENT, 'Accept': 'application/json'}
         if content_type:
             headers['Content-Type'] = content_type
         if token:
             headers['Authorization'] = 'Bearer ' + token
-        if self._last is not None and self._monotonic() - self._last < MIN_GAP:
-            self._sleep(MIN_GAP - (self._monotonic() - self._last))
-        self._last = self._monotonic()
+        self._pace()
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             try:
@@ -648,15 +1112,30 @@ class Zaptec:
             except urllib.error.HTTPError as e:
                 answer = e
             with answer:
+                length, chunked = getattr(answer, 'length', None), bool(getattr(answer, 'chunked', False))
+                closed_off = getattr(answer, 'closed_off', bool)
+                headed = closed_off()
                 body = answer.read(MAX_BODY + 1)
+                framed = headed and (closed_off() if chunked else length is not None)
                 status = answer.status if hasattr(answer, 'status') else answer.code
                 headers = answer.headers
         except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
             reason = getattr(e, 'reason', None) or e
-            raise ZaptecError(f'Zaptec could not be reached ({method} {path}): {reason}') from None
+            never = isinstance(reason, (ConnectionRefusedError, socket.gaierror))
+            raise (ZaptecNotSent if never else ZaptecError)(f'Zaptec could not be reached ({method} {path}): {reason}') from None
         if len(body) > MAX_BODY:
             raise ZaptecError(f'the answer to {method} {path} is larger than {MAX_BODY // 1048576} MB: not read')
-        return status, headers, body.decode('utf-8', 'replace')
+        if length is not None and len(body) < length:
+            raise ZaptecError(f'the answer to {method} {path} broke off after {len(body)} of {length} bytes')
+        return status, headers, body.decode('utf-8-sig', 'replace'), framed
+
+    def _pace(self):
+        """No request sooner than MIN_GAP after the one before."""
+        if self._last is not None:
+            short = MIN_GAP - (self._monotonic() - self._last)
+            if short > 0:
+                self._sleep(short)
+        self._last = self._monotonic()
 
     def _wait(self, headers, already):
         """Seconds to wait after a 429: never less than the service asks for, longer each time, never
@@ -682,7 +1161,7 @@ class Zaptec:
         """A new token for the login of the settings. The token endpoint allows one request a second."""
         form = urllib.parse.urlencode({'grant_type': 'password', 'username': self.config.user, 'password': self.config.password}).encode()
         for attempt in range(3):
-            status, headers, text = self._exchange('POST', '/oauth/token', data=form, content_type='application/x-www-form-urlencoded')
+            status, headers, text, _ = self._exchange('POST', '/oauth/token', data=form, content_type='application/x-www-form-urlencoded')
             if status != 429 or attempt == 2:
                 break
             self._sleep(self._wait(headers, attempt))
@@ -691,13 +1170,17 @@ class Zaptec:
         except (ValueError, RecursionError):
             answer = None
         token = answer.get('access_token') if isinstance(answer, dict) else None
+        if status == 200 and isinstance(token, str) and token and not _TOKEN.fullmatch(token):
+            raise ZaptecError('Zaptec answered the login with a token that cannot be one (a space, a line break or another '
+                              'character no token has): it is not used')
         if status == 200 and isinstance(token, str) and token:
             life = _number(answer.get('expires_in'))
             expires = self._clock().timestamp() + (float(life) if life and life > 0 else 3600.0)
+            self._keep_out(token, expires)
             self._token = (token, expires)
             self._store('token', token=token, expires=expires)
             return token
-        said = _said(text, self._hide)
+        said = _said(text, self._scrub)
         if status in (400, 401, 403):
             raise ZaptecError(f'Zaptec refused the login ({status}): {said}')
         if status == 429:
@@ -712,33 +1195,39 @@ class Zaptec:
         self._token = None
         self._drop('token')
 
-    def _bearer(self):
+    def _bearer(self, login=True):
+        """The login token to send. Where none is held that lasts, a new one is fetched; without
+        `login` none is fetched and there is none."""
         now = self._clock().timestamp()
         if self._token and self._token[1] - now > TOKEN_MARGIN:
             return self._token[0]
         kept = self._load('token')
-        if (kept and isinstance(kept.get('token'), str) and isinstance(kept.get('expires'), (int, float))
-                and kept['expires'] - now > TOKEN_MARGIN):
+        if (kept and isinstance(kept.get('token'), str) and _TOKEN.fullmatch(kept['token'])
+                and isinstance(kept.get('expires'), (int, float)) and kept['expires'] - now > TOKEN_MARGIN):
+            self._keep_out(kept['token'], kept['expires'])
             self._token = (kept['token'], kept['expires'])
             return kept['token']
-        return self.login()
+        return self.login() if login else None
 
-    def _call(self, method, path, query=None, body=None):
+    def _call(self, method, path, query=None, body=None, patient=True):
         """A call that only reads, with the token. A token the service no longer takes is replaced
         once; a 429 is waited out; a gateway error is tried again, because nothing is changed by
-        asking twice."""
+        asking twice. Without patience nothing is waited for and no login is made: the call fails
+        and the caller goes on."""
         data = json.dumps(body).encode() if body is not None else None
         again = busy = gateway = 0
         while True:
-            status, headers, text = self._exchange(method, path, query, data, 'application/json' if data is not None else None,
-                                                   self._bearer())
+            token = self._bearer(login=patient)
+            if token is None:
+                raise ZaptecError('the login token ran out, and no new one is fetched for a look that does not wait')
+            status, headers, text, _ = self._exchange(method, path, query, data, 'application/json' if data is not None else None, token)
             if status == 401 and not again:
                 self.forget()
                 again = 1
-            elif status == 429 and busy < RETRY_BUSY:
+            elif status == 429 and patient and busy < RETRY_BUSY:
                 self._sleep(self._wait(headers, busy))
                 busy += 1
-            elif status in (502, 503, 504) and gateway < RETRY_GATEWAY:
+            elif status in (502, 503, 504) and patient and gateway < RETRY_GATEWAY:
                 self._sleep(2 ** gateway * (1 + random.random() / 4))
                 gateway += 1
             else:
@@ -747,10 +1236,11 @@ class Zaptec:
             try:
                 return fold_keys(json.loads(text)) if text.strip() else None
             except (ValueError, RecursionError):
-                raise ZaptecError(f'Zaptec answered {method} {path} with something that is not JSON: {" ".join(text.split())[:120]!r}') from None
+                raise ZaptecError(f'Zaptec answered {method} {path} with something that is not JSON: '
+                                  f'{self._scrub(" ".join(text.split()), 120)!r}') from None
         if status == 204:
             return None
-        said = _said(text)
+        said = _said(text, self._scrub)
         if status == 401:
             raise ZaptecError('Zaptec does not take the login token (401), also not a new one')
         if status == 403:
@@ -759,7 +1249,8 @@ class Zaptec:
         if status == 404:
             raise ZaptecError(f'Zaptec does not know that (404 for {path}): {said}')
         if status == 429:
-            raise ZaptecError(f'Zaptec keeps answering with too many requests (429), also after waiting {RETRY_BUSY} times: try again later')
+            raise ZaptecError('Zaptec keeps answering with too many requests (429)'
+                              + (f', also after waiting {RETRY_BUSY} times' if patient else '') + ': try again later')
         if status >= 500:
             raise ZaptecError(f'Zaptec answered {status} to {method} {path}: {said}. Their service may be in trouble; their status page says more')
         raise ZaptecError(f'Zaptec refused {method} {path} ({status}): {said}')
@@ -783,7 +1274,7 @@ class Zaptec:
     def _uuid(value):
         """An id of the service, checked before it becomes part of an address or a file name."""
         if not isinstance(value, str) or not _UUID.fullmatch(value):
-            raise ZaptecError(f'the service gave an id that is not one: {str(value)[:60]!r}')
+            raise ZaptecError('the service gave an id that is not one')         # and it is not shown: it may be anything
         return value.lower()
 
     # ---- time
@@ -863,8 +1354,10 @@ class Zaptec:
         return {'installation': row.get('name'), 'listed_at': self._at(at, self._zone(row['id'])), 'circuits': circuits}
 
     @_guarded
-    def firmware(self, which=None):
-        """The firmware of every charger of an installation and whether a newer one waits."""
+    def firmware(self, which=None, history=False):
+        """The firmware of every charger of an installation and whether a newer one waits. With
+        history also since when each charger has reported the version it runs: one read of the
+        state per charger."""
         row = self._installation(which)
         iid = self._uuid(row['id'])
         names = {c.get('id'): c.get('name') for c in self._chargers()[0]}
@@ -878,17 +1371,36 @@ class Zaptec:
                     for r in rows if isinstance(r, dict)]
 
         rows, at = self._cached(f'firmware-{iid}', self.config.list_cache, fetch)
+        zone = self._zone(row['id'])
         versions = collections.Counter(r['version'] for r in rows if isinstance(r.get('version'), str))
-        return {'installation': row.get('name'), 'listed_at': self._at(at, self._zone(row['id'])), 'chargers': rows,
-                'versions': dict(versions.most_common()),
-                'not_up_to_date': [r.get('charger') or r.get('device_id') for r in rows if r.get('up_to_date') is False]}
+        out = {'installation': row.get('name'), 'listed_at': self._at(at, zone), 'chargers': rows,
+               'versions': dict(versions.most_common()),
+               'not_up_to_date': [r.get('charger') or r.get('device_id') for r in rows if r.get('up_to_date') is False]}
+        if history:
+            mine = {c.get('device_id'): c for c in self._chargers()[0] if c.get('installation_id') == row['id']}
+            out['chargers'], unknown = [dict(r) for r in rows], []
+            for index, r in enumerate(out['chargers']):
+                charger, since = mine.get(r.get('device_id')), None
+                if charger and index < MAX_STATUS:
+                    try:
+                        since = _local(_observed(self._state(charger)[0], FIRMWARE)[1], zone)
+                    except ZaptecError:
+                        pass
+                if since:
+                    r['since'] = since
+                else:
+                    unknown.append(r.get('charger') or r.get('device_id'))
+            if unknown:
+                out['since_unknown'] = unknown
+        return out
 
     # ---- chargers
     def _chargers(self):
         return self._cached('chargers', self.config.list_cache, lambda: [
             row for row in (_charger_row(r) for r in self._pages('/api/chargers')) if _is_id(row.get('id'))])
 
-    def _charger(self, which):
+    def _charger(self, which, partial=True):
+        """The charger `which` names. A change takes the name in full: a part of it is good enough to read with."""
         if not isinstance(which, str) or not which.strip():
             raise ZaptecError('a charger is named by its name, its serial number (device id) or its id')
 
@@ -897,12 +1409,12 @@ class Zaptec:
 
         rows, at = self._chargers()
         try:
-            return _pick(rows, which, ('id', 'device_id', 'name'), 'charger', label)
+            return _pick(rows, which, ('id', 'device_id', 'name'), 'charger', label, partial)
         except ZaptecError:
             if self._clock().timestamp() - at <= UNKNOWN_AFTER:
                 raise
         self._drop('chargers')            # it may have been installed since the list was read
-        return _pick(self._chargers()[0], which, ('id', 'device_id', 'name'), 'charger', label)
+        return _pick(self._chargers()[0], which, ('id', 'device_id', 'name'), 'charger', label, partial)
 
     @_guarded
     def chargers(self, installation=None):
@@ -916,16 +1428,16 @@ class Zaptec:
         return {'listed_at': self._at(at, zone), 'chargers': rows}
 
     @_guarded
-    def _state(self, charger):
+    def _state(self, charger, fresh=False, patient=True):
         cid = self._uuid(charger['id'])
 
         def fetch():
-            rows = self._call('GET', f'/api/chargers/{cid}/state')
+            rows = self._call('GET', f'/api/chargers/{cid}/state', patient=patient)
             if not isinstance(rows, list):
                 raise ZaptecError('Zaptec answered the state of a charger with something that is not a list')
             return _observations(rows, charger.get('type'))
 
-        return self._cached(f'state-{cid}', self.config.state_cache, fetch)
+        return self._cached(f'state-{cid}', self.config.state_cache, fetch, fresh)
 
     @_guarded
     def state(self, charger, everything=False):
@@ -933,8 +1445,12 @@ class Zaptec:
         row = self._charger(charger)
         observations, at = self._state(row)
         zone = self._zone(row.get('installation_id'))
+        summary = _summary(observations)
+        since = _local(_observed(observations, FIRMWARE)[1], zone)
+        if since and 'firmware' in summary:
+            summary['firmware_since'] = since
         out = {'charger': row.get('name'), 'device_id': row.get('device_id'), 'id': row.get('id'), 'installation': row.get('installation'),
-               'read_at': self._at(at, zone), 'newest_value_at': _newest(observations, zone), 'summary': _summary(observations)}
+               'read_at': self._at(at, zone), 'newest_value_at': _newest(observations, zone), 'summary': summary}
         if everything:
             out['observations'] = [_clean({**o, 'at': _local(parse_time(o.get('at')), zone)}) for o in observations]
         return _clean(out)
@@ -972,6 +1488,291 @@ class Zaptec:
         if len(mine) > MAX_STATUS:
             out['not_read'] = f'{len(mine) - MAX_STATUS} more chargers: read them one by one'
         return out
+
+    # ---- the one change: restarting a charger
+    def writes_off(self):
+        """None while a change may be sent, else why not, in words. Where the settings came from
+        files, the switch is read from them again: taking the line out stops a program that is
+        already running."""
+        ignored = []
+        if _switch(self.config.switch_files, ignored) if self.config.switch_files else self.config.writes:
+            return None
+        return ('ZAPTEC_WRITES=1 in the settings file switches changes on (the environment does not count)'
+                + (f'. It stands in a file that does not count: {"; ".join(ignored)}' if ignored else ''))
+
+    def writes_allowed(self):
+        return self.writes_off() is None
+
+    def writes_on(self):
+        why = self.writes_off()
+        if why:
+            raise ZaptecError('changes are switched off in this installation of the program: ' + why)
+
+    @_guarded
+    def charger_id(self, which):
+        """The id of the charger a full name, serial number or id stands for."""
+        return self._charger(which, partial=False)['id']
+
+    def _look(self, row, patient=True):
+        """The state of a charger as Zaptec has it now: asked for, whatever is kept."""
+        return self._state(row, fresh=True, patient=patient)[0]
+
+    def _still(self, row):
+        """Ask Zaptec for this one charger and see that it is the charger the kept list says it is.
+        The list may be an hour old, and a name that moved to another charger in that hour must not
+        send a change to the charger that used to carry it."""
+        raw = self._call('GET', f'/api/chargers/{self._uuid(row["id"])}')
+        now = _charger_row(raw) if isinstance(raw, dict) else {}
+        if now.get('id') != row['id']:
+            raise ZaptecError('Zaptec was asked about that charger and answered about another charger or about none: nothing is done')
+        if any(now.get(k) != row.get(k) for k in ('name', 'device_id')):
+            self._drop('chargers')
+            raise ZaptecError('the list of chargers kept here was out of date: Zaptec now has that charger as '
+                              f'{_text(now.get("name")) or _text(now.get("device_id")) or "something else"}. '
+                              'The list is read again: make a new preview')
+
+    def _log(self, entry, zone=None):
+        path = self.config.log
+        entry = {k: self._scrub(v) if k in ('error', 'answer') and isinstance(v, str) else v for k, v in entry.items()}
+        line = json.dumps({'at': _local(self._clock(), zone or UTC), 'user': self.config.user, **entry}, ensure_ascii=False) + '\n'
+        data = line.encode('utf-8', 'backslashreplace')
+        if os.path.lexists(path) and not os.path.isfile(path):
+            raise OSError(errno.EINVAL, 'it is not a plain file')          # a device or a pipe keeps nothing
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        new = not os.path.lexists(path)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK, 0o600)
+        try:
+            found = os.fstat(fd)
+            if not stat.S_ISREG(found.st_mode):
+                raise OSError(errno.EINVAL, 'it is not a plain file')
+            if found.st_mode & 0o077 and hasattr(os, 'geteuid') and found.st_uid == os.geteuid():
+                os.fchmod(fd, 0o600)
+            if found.st_size and os.pread(fd, 1, found.st_size - 1) != b'\n':
+                data = b'\n' + data               # what stands there is half a line: this one starts on its own
+            written = os.write(fd, data)
+            if written != len(data):
+                try:                        # half a line is taken out again, unless another program wrote meanwhile
+                    if os.fstat(fd).st_size == found.st_size + written:
+                        os.ftruncate(fd, found.st_size)
+                except OSError:
+                    pass
+                raise OSError(errno.ENOSPC, 'the line did not go in whole')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if new:                             # a file that was just made lasts only when its folder knows of it
+            folder = os.open(os.path.dirname(path), os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+
+    def _log_or_stop(self, entry, zone):
+        """The line that says a change is about to be sent. Without it nothing is sent."""
+        try:
+            self._log(entry, zone)
+        except OSError as e:
+            self._log_after({**entry, 'state': 'not_sent', 'error': 'the line before it could not be written'}, zone)
+            raise ZaptecError(f'the log of changes {_plain(self.config.log)} cannot be written ({e.strerror or e}): '
+                              'nothing is sent without it') from None
+
+    def _log_after(self, entry, zone):
+        """A line about something already sent, or not sent after all. A log that fails now must
+        not hide what happened, and neither must an interrupt at this moment: the problem comes
+        back as text."""
+        try:
+            self._log(entry, zone)
+        except KeyboardInterrupt:
+            return LOG_INTERRUPTED
+        except Exception as e:  # noqa: BLE001
+            return f'The log of changes could not be written afterwards ({getattr(e, "strerror", None) or type(e).__name__}).'
+
+    @_guarded
+    def write_log(self, limit=20):
+        """The changes that were sent from here, oldest first: the newest `limit` entries of the log."""
+        limit = limit if isinstance(limit, int) and not isinstance(limit, bool) else 20
+        entries, more = read_log(self.config.log)
+        out = {'log': _plain(self.config.log), 'entries': entries[-max(1, min(limit, 200)):]}
+        if more or len(entries) > len(out['entries']):
+            out['older_entries'] = 'not shown'
+        return out
+
+    @_guarded
+    def prepare_restart(self, charger):
+        """What restarting a charger would mean, as the plan restart() takes. Nothing is sent. Zaptec
+        is asked whether the charger is still the one the kept list says, its state is read anew,
+        and the log of changes is read for a restart sent before."""
+        row = self._charger(charger, partial=False)
+        self._still(row)
+        zone = self._zone(row.get('installation_id'))
+        now = _summary(self._look(row))
+        name = row.get('name') or row.get('device_id') or row['id']
+        notes = []
+        if now.get('online') is False:
+            notes.append('Zaptec has this charger as offline: a restart may not reach it.')
+        if now.get('mode') == 'charging':
+            notes.append('A car is charging here' + (f' ({now["session_kwh"]} kWh so far)' if now.get('session_kwh') is not None else '')
+                         + ': a restart interrupts that.')
+        elif now.get('mode') in (None, 'unknown'):
+            notes.append('Zaptec does not say what this charger is doing: whether a car is charging here is not known.')
+        elif now.get('mode') != 'disconnected':
+            notes.append('A car is connected here.')
+        earlier = _earlier(read_log(self.config.log)[0], row['id'], self._clock())
+        if earlier and earlier['state'] == 'unknown':
+            notes.append(f'A restart of this charger was sent from here at {earlier["at"]} and its outcome is unknown: '
+                         'it may have restarted then.')
+        elif earlier:
+            notes.append(f'A restart of this charger was sent from here at {earlier["at"]} and accepted.')
+        key, off = os.urandom(8).hex(), self.writes_off()
+        for old in [k for k, made in self._previews.items()
+                    if self._monotonic() - made['mono'] > PREVIEW_LIFE or made['plan']['id'] == row['id']]:
+            del self._previews[old]
+        plan = _clean({
+            'command': 'restart', 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'], 'installation': row.get('installation'),
+            'read_at': _local(self._clock(), zone),
+            'now': _clean({k: now.get(k) for k in ('online', 'mode', 'power_w', 'session_kwh', 'warnings', 'firmware')}),
+            'earlier': earlier, 'notes': notes, 'writes': 'off: ' + off if off else 'on', '_preview': key})
+        self._previews[key] = {'plan': copy.deepcopy(plan), 'name': row.get('name'), 'device_id': row.get('device_id'),
+                               'mono': self._monotonic(), 'wall': self._clock()}
+        return plan
+
+    @_guarded
+    def restart(self, plan, wait=None):
+        """Send the restart a plan from prepare_restart() describes, then look at the charger every
+        VERIFY_STEP seconds for up to `wait` seconds (ZAPTEC_VERIFY when not given) for the new
+        start to show. Not seeing it within the wait is not a failure. A plan is good once, for ten
+        minutes, for the client that made it, and as that client gave it: what is acted on is the
+        client's own copy. The command goes out once, whatever happens after it."""
+        self.writes_on()
+        wait = self.config.verify if wait is None else wait
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= MAX_VERIFY:
+            raise ZaptecError(f'wait is a number of seconds from 0 to {MAX_VERIFY:g}')
+        if not isinstance(plan, dict) or plan.get('command') != 'restart' or not _is_id(plan.get('id')) or not isinstance(plan.get('now'), dict):
+            raise ZaptecError('restart() takes the plan prepare_restart() gave, as it gave it')
+        made = self._previews.pop(plan['_preview'], None) if isinstance(plan.get('_preview'), str) else None
+        if (made is None or made['plan']['id'] != plan['id'] or self._monotonic() - made['mono'] > PREVIEW_LIFE
+                or not 0 <= (self._clock() - made['wall']).total_seconds() <= PREVIEW_LIFE):
+            raise ZaptecError('restart() takes the plan of a preview this client made in the last ten minutes, and takes it '
+                              'once: make a new preview')
+        if _written(plan) != _written(made['plan']):
+            raise ZaptecError('restart() takes the plan prepare_restart() gave, as it gave it: make a new preview')
+        plan = made['plan']
+        row = next((r for r in self._chargers()[0] if r.get('id') == plan['id']), None)
+        if row is None:
+            raise ZaptecError('the charger of this plan is not among the chargers this login sees: make a new preview')
+        cid, zone = self._uuid(row['id']), self._zone(row.get('installation_id'))
+        name = row.get('name') or row.get('device_id') or row['id']
+        if any(row.get(k) != made[k] for k in ('name', 'device_id')):
+            raise ZaptecError(f'the charger the preview showed as {plan["charger"]} is {name} at Zaptec by now: make a new preview')
+        self._still(row)                    # a login, when one is due, is made here: before the charger is looked at
+        before = self._look(row)
+        was, now = plan['now'], _summary(before)
+        if (was.get('online'), was.get('mode')) != (now.get('online'), now.get('mode')):
+            raise ZaptecError(f'{name} is not as the preview showed it (it was {_shape(was)}, it is {_shape(now)}): make a new preview')
+        self.writes_on()                    # asked again: the looks above took time
+        if self._monotonic() - made['mono'] > PREVIEW_LIFE or not 0 <= (self._clock() - made['wall']).total_seconds() <= PREVIEW_LIFE:
+            raise ZaptecError(f'the preview ran out while {name} was looked at: nothing was sent. Make a new preview')
+        token = self._bearer(login=False)   # and none is made after it: the look would be old by the time the command left
+        if token is None:
+            raise ZaptecError(f'the login ran out while {name} was looked at: nothing was sent. Make a new preview')
+        about = {'event': 'restart', 'id': os.urandom(4).hex(), 'charger': name, 'charger_id': row['id'],
+                 'device_id': row.get('device_id'), 'installation': row.get('installation')}
+        self._log_or_stop({**about, 'state': 'sending'}, zone)
+        off = self.writes_off()             # the switch once more, with the line written and before the request
+        if off:
+            problem = self._log_after({**about, 'state': 'not_sent', 'error': 'changes were switched off'}, zone)
+            raise ZaptecError(f'the restart of {name} was not sent: changes were switched off while it was prepared. {off}'
+                              + (f'. {problem} For this try it still says sending.' if problem else ''))
+        sent_at = self._clock()
+        answer = self._send_command(cid, RESTART, token, about, zone, f'the restart of {name}')
+        out = _clean({'command': 'restart', 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'],
+                      'state': 'accepted', 'answer': self._scrub(answer) or None, 'sent_at': _local(sent_at, zone)})
+        problem = None
+        try:                                # the restart is a fact by now: nothing that fails from here on may hide it
+            self._drop('state-' + cid)
+            problem = self._log_after(_clean({**about, 'state': 'accepted', 'answer': out.get('answer')}), zone)
+            if problem == LOG_INTERRUPTED:
+                raise KeyboardInterrupt
+            if wait > 0:
+                if None in (_number(_observed(before, UPTIME)[0]), _observed(before, UPTIME)[1]):
+                    at, waited, looks = None, 0.0, 0
+                    out['note'] = ('The charger had reported no uptime before the restart, so a new start cannot be told '
+                                   'from here: read its state in a while.')
+                else:
+                    at, waited, looks = self._watch(row, before, wait, sent_at)
+                    if at is None and looks:
+                        out['note'] = (f'In {waited:g} s the charger did not report a new start (an uptime that began again). '
+                                       'That is no proof it did not restart: read its state in a while.')
+                    elif at is None:
+                        out['note'] = (f'In {waited:g} s the charger could not be read once, so nothing is known of a new '
+                                       'start: read its state in a while.')
+                out.update(seen=at is not None, waited_s=waited)
+                if at is not None:
+                    out['restarted_at'] = _local(at, zone)
+                if looks:                   # not seen is said of a charger that was read, and of no other
+                    problem = self._log_after({**about, 'state': 'seen' if at is not None else 'not_seen', 'waited_s': waited}, zone) or problem
+        except KeyboardInterrupt:
+            out['note'] = 'The restart was accepted. What came after it was interrupted: read the state of the charger in a while.'
+        except Exception as e:  # noqa: BLE001
+            out['note'] = f'The restart was accepted. Looking at the charger afterwards went wrong ({type(e).__name__}): read its state in a while.'
+        if problem:
+            out['log_problem'] = problem
+        return out
+
+    def _send_command(self, cid, number, token, about, zone, what):
+        """One command to a charger, sent once; what Zaptec said with its yes comes back. Whatever
+        goes wrong after it has left is written down and is never a reason for a second try: not
+        a lost answer, not a gateway error, not a token the service turns down, not a 429."""
+        if number != RESTART:
+            raise ZaptecError('the restart is the only command this program sends')
+        def noted(state, error, message):
+            """Write down how it went, and give the message back. Where the line cannot be written
+            the message says so: the next preview will call the outcome of this try unknown."""
+            problem = self._log_after({**about, 'state': state, 'error': error}, zone)
+            return message if not problem else f'{message.rstrip(".")}. {problem} For this try it still says sending.'
+
+        try:
+            status, _, text, framed = self._exchange('POST', f'/api/chargers/{cid}/sendCommand/{number}', token=token)
+            outcome, said = _command_outcome(status, text, self._scrub, framed)
+        except ZaptecNotSent as e:
+            raise ZaptecError(noted('not_sent', self._scrub(' '.join(str(e).split()), MAX_VALUE),
+                                    f'{what} was not sent: {e}')) from None
+        except KeyboardInterrupt:
+            raise ZaptecUnconfirmed(noted('unknown', 'interrupted while the answer was awaited',
+                                          f'{what} was interrupted while the answer of Zaptec was awaited: it may or may '
+                                          f'not have been sent and done. {LOOK_LATER}')) from None
+        except Exception as e:  # noqa: BLE001  also an answer that arrived and could not be read
+            raise ZaptecUnconfirmed(noted('unknown', f'no answer that could be read ({type(e).__name__})',
+                                          f'{what} was sent, but no answer of Zaptec arrived that could be read '
+                                          f'({self._scrub(" ".join(str(e).split()), 200)}): it may or may not have been '
+                                          f'done. {LOOK_LATER}')) from None
+        if outcome == 'accepted':
+            return said
+        if outcome == 'unknown':
+            raise ZaptecUnconfirmed(noted('unknown', said[:MAX_VALUE],
+                                          f'{what} was sent and {said}: that does not say whether it was done, it may or '
+                                          f'may not have been. {LOOK_LATER}'))
+        if status == 401:
+            self.forget()
+        raise ZaptecError(noted('refused', said[:MAX_VALUE], f'{what} was not done: {said}'))
+
+    def _watch(self, row, before, wait, sent_at):
+        """(when the charger reported a new start or None, seconds waited, looks that were
+        answered). The wait is by the clock, and a look does not sit out what the service asks for
+        and makes no login: it is skipped."""
+        start, looks = self._monotonic(), 0
+        while (left := wait - (self._monotonic() - start)) > 0.001:
+            self._sleep(min(VERIFY_STEP, left))
+            if self._monotonic() - start > wait + LOOK_LATE:        # the sleep ran long: the wait is over, no look begins now
+                break
+            try:
+                at = _restarted(before, self._look(row, patient=False), sent_at)
+            except ZaptecError:             # a charger that is starting may not answer, and the service may not either
+                continue
+            looks += 1
+            if at is not None:
+                return at, round(self._monotonic() - start, 1), looks
+        return None, round(self._monotonic() - start, 1), looks
 
     # ---- sessions and usage
     @_guarded
@@ -1061,8 +1862,76 @@ class Zaptec:
 
 
 # ---------------------------------------------------------------- command line
-def main(argv=None):
-    parser = argparse.ArgumentParser(prog='zaptec', description='Read a Zaptec charging installation through the published API.')
+def _terminal():
+    """Whether a person can be asked: both the question (stderr) and the answer (stdin) are a terminal."""
+    try:
+        return all(stream.isatty() for stream in (sys.stdin, sys.stderr))
+    except (AttributeError, ValueError, OSError):       # a stream that is closed or missing is no terminal
+        return False
+
+
+def _typed():
+    """The line typed at the terminal, without its end; nothing where there is none."""
+    try:
+        return sys.stdin.readline().rstrip('\r\n')
+    except (OSError, ValueError, AttributeError):
+        return ''
+
+
+def _emit(out, stream=None, must=False):
+    """An answer as JSON: on stdout, or on `stream`. Where the stream cannot show a character the
+    JSON is written with escapes. Where there is no stdout, or it is gone, what was read is not
+    poured into stderr, which may be collected anywhere. Only an answer that `must` be said goes
+    there: the result of a change that was sent."""
+    target = stream or sys.stdout
+    try:
+        try:
+            print(json.dumps(out, ensure_ascii=False, indent=1), file=target)
+        except UnicodeEncodeError:
+            print(json.dumps(out, indent=1), file=target)
+        target.flush()
+    except (OSError, ValueError, AttributeError):
+        if stream is not None or target is not sys.stdout:
+            return
+        try:
+            if must:
+                print(json.dumps(out), file=sys.stderr)
+        except (OSError, ValueError):
+            pass
+        try:                                # so that the interpreter does not fail on the same stream when it ends
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError, AttributeError):
+            pass
+
+
+def shown(plan):
+    """A preview without what only the program needs."""
+    return {k: v for k, v in plan.items() if not k.startswith('_')}
+
+
+def _restart_asked(z, args):
+    """The preview; with --send the preview and a question on the terminal, then the restart when the answer is yes."""
+    if not args.send:
+        return shown(z.prepare_restart(args.charger))
+    if not _terminal():
+        raise ZaptecError('--send asks for a yes at a terminal and this is not one: nothing was sent')
+    z.writes_on()
+    plan = z.prepare_restart(args.charger)
+    _emit(shown(plan), sys.stderr)
+    try:                                    # what was typed before the question was shown is no answer to it
+        import termios
+        termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:  # noqa: BLE001  no terminal queue to empty: nothing was typed ahead into one either
+        pass
+    print(f'Restart {json.dumps(plan["charger"])} now? Type yes to send it: ', end='', file=sys.stderr, flush=True)
+    if _typed().strip() != 'yes':
+        raise ZaptecError('not sent: the answer was not yes')
+    return z.restart(plan, wait=args.wait)
+
+
+def _run(argv):
+    parser = argparse.ArgumentParser(prog='zaptec', description='Read a Zaptec charging installation through the published API, '
+                                     'and restart a charger where ZAPTEC_WRITES=1 allows.')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('installations', help='the installations this login sees')
     one = sub.add_parser('installation', help='one installation with its settings')
@@ -1070,7 +1939,10 @@ def main(argv=None):
     one.add_argument('--users', action='store_true', help='with the people who charged there in the last year')
     for name, text in (('circuits', 'circuits and the chargers on each'), ('chargers', 'the chargers'),
                        ('status', 'every charger as it is now'), ('firmware', 'firmware per charger')):
-        sub.add_parser(name, help=text).add_argument('installation', nargs='?')
+        listed = sub.add_parser(name, help=text)
+        listed.add_argument('installation', nargs='?')
+        if name == 'firmware':
+            listed.add_argument('--history', action='store_true', help='also since when each charger runs its version (reads every charger)')
     state = sub.add_parser('state', help='one charger now')
     state.add_argument('charger')
     state.add_argument('--all', action='store_true', help='every observation, not only the summary')
@@ -1086,6 +1958,11 @@ def main(argv=None):
             ranged.add_argument('--voided', action='store_true', help='show voided sessions too')
         else:
             ranged.add_argument('--by', default='user', choices=list(GROUPS))
+    again = sub.add_parser('restart', help='restart one charger; only shows what would be sent unless --send is given')
+    again.add_argument('charger', help='its name, serial number or id, in full')
+    again.add_argument('--send', action='store_true', help='show it, ask on the terminal, then send it')
+    again.add_argument('--wait', type=float, help='seconds to watch the charger afterwards (default ZAPTEC_VERIFY, 0 = do not watch)')
+    sub.add_parser('log', help='the changes that were sent from here').add_argument('--limit', type=int, default=20)
     sub.add_parser('forget', help='drop the kept login token')
     args = parser.parse_args(argv)
     try:
@@ -1099,16 +1976,32 @@ def main(argv=None):
             'circuits': lambda: z.circuits(args.installation),
             'chargers': lambda: z.chargers(args.installation),
             'status': lambda: z.status(args.installation),
-            'firmware': lambda: z.firmware(args.installation),
+            'firmware': lambda: z.firmware(args.installation, history=args.history),
+            'restart': lambda: _restart_asked(z, args),
+            'log': lambda: z.write_log(args.limit),
             'state': lambda: z.state(args.charger, everything=args.all),
             'sessions': lambda: z.sessions(args.month, args.since, args.until, args.installation, args.charger, args.limit, args.voided),
             'usage': lambda: z.usage(args.month, args.since, args.until, args.installation, args.by),
         }[args.command]()
+    except ZaptecUnconfirmed as e:          # sent, and nobody knows how it went: not the same as an error before anything left
+        print('zaptec: ' + ' '.join(str(e).split()).encode('ascii', 'backslashreplace').decode(), file=sys.stderr)
+        return 3
     except ZaptecError as e:
-        print('zaptec: ' + ' '.join(str(e).split()), file=sys.stderr)
+        print('zaptec: ' + ' '.join(str(e).split()).encode('ascii', 'backslashreplace').decode(), file=sys.stderr)
         return 1
-    print(json.dumps(out, ensure_ascii=False, indent=1))
+    except Exception as e:  # noqa: BLE001  a fault of the program itself: still one line, and its own exit code
+        print(f'zaptec: a fault in the program itself ({type(e).__name__})', file=sys.stderr)
+        return 4
+    _emit(out, must=args.command == 'restart' and args.send)
     return 0
+
+
+def main(argv=None):
+    try:
+        return _run(argv)
+    except KeyboardInterrupt:               # wherever it lands: one line, and the exit code a shell expects
+        print('zaptec: interrupted', file=sys.stderr)
+        return 130
 
 
 if __name__ == '__main__':

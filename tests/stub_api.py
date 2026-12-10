@@ -1,10 +1,18 @@
 """An in-process stand-in for the Zaptec API, speaking the documented calls the client uses:
 the token endpoint, installations, the hierarchy, chargers, charger state, archived sessions,
-the usage report and the firmware list. It answers from the made-up site in site.py.
+the usage report, the firmware list and the command call. It answers from the made-up site in
+site_data.py.
 
 Every request is recorded in `calls`, so a test can prove what was sent and how often.
-`fail` and `token_fail` hold answers to give instead of the real one, first in first out:
-(status, headers, body)."""
+`fail` and `token_fail` hold answers to give instead of the real one, first in first out
+(('cut', status, body, n) sends the headers of the whole body and then only n bytes of it,
+('raw', bytes) sends those bytes and nothing else):
+(status, headers, body). `command_answers` does the same for the command call alone, and there
+the answer 'drop' closes the connection without a word.
+
+A restart (command 102) that is accepted shows in the state of the charger `restart_lag` seconds
+later, by the clock a test hands over as `clock`: the charger reports its uptime (820) anew,
+as `restart_uptime`. With `restart_lag = None` it never shows."""
 import datetime
 import http.server
 import json
@@ -54,6 +62,12 @@ class StubApi:
         self.list_without_zone = False   # the list of installations has no time zone, the details have it
         self.naive_times = False      # session times without the Z
         self.forbidden = set()        # charger ids this login may not read the state of
+        self.commands = []            # (charger id, command number) of every command that was accepted
+        self.command_answers = []     # answers for the next command calls, or 'drop'
+        self.clock = lambda: datetime.datetime.now(UTC)     # the time, for what a restart does to the state
+        self.restart_lag = 20         # seconds until a restart shows in the state; None: never
+        self.restart_uptime = '0.002'
+        self._restarting = {}         # charger id -> when its new uptime shows
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), self._handler())
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
@@ -128,12 +142,27 @@ class StubApi:
         if method == 'GET' and parts == ['chargers']:
             rows = [c for c in self.site['chargers'] if one('InstallationId') in (None, c['installationId'])]
             return self._paged(rows, query)
+        if method == 'GET' and len(parts) == 2 and parts[0] == 'chargers':
+            for row in self.site['chargers']:
+                if row['id'] == parts[1]:
+                    return row
+            raise Refuse(404, 'Not Found', 'Charger not found.')
         if method == 'GET' and len(parts) == 3 and parts[0] == 'chargers' and parts[2] == 'state':
             if parts[1] in self.forbidden:
                 raise Refuse(403, 'Forbidden', 'Owner or service permissions are required.')
             if parts[1] not in self.site['states']:
                 raise Refuse(404, 'Not Found', 'Charger not found.')
+            self._restarted(parts[1])
             return self.site['states'][parts[1]]
+        if method == 'POST' and len(parts) == 4 and parts[0] == 'chargers' and parts[2] == 'sendCommand':
+            if parts[1] not in self.site['states']:
+                raise Refuse(404, 'Not Found', 'Charger not found.')
+            if body is not None or parts[3] not in ('102', '200', '506', '507', '10001'):
+                raise Refuse(400, 'Bad Request', 'A supported command, without a body.')
+            self.commands.append((parts[1], int(parts[3])))
+            if parts[3] == '102' and self.restart_lag is not None:
+                self._restarting[parts[1]] = self.clock() + datetime.timedelta(seconds=self.restart_lag)
+            return ''
         if method == 'GET' and parts == ['sessions', 'archived']:
             return self._archived(query, one)
         if method == 'POST' and parts == ['chargehistory', 'installationreport']:
@@ -142,6 +171,16 @@ class StubApi:
             self._installation(parts[2])
             return self.site['firmware'][parts[2]]
         raise Refuse(404, 'Not Found', f'No such call: {method} {path}')
+
+    def _restarted(self, cid):
+        due = self._restarting.get(cid)
+        if due is None or self.clock() < due:
+            return
+        del self._restarting[cid]
+        rows = self.site['states'][cid]
+        rows[:] = [r for r in rows if r['stateId'] != 820]
+        rows.append({'chargerId': cid, 'stateId': 820, 'stateName': None, 'valueAsString': self.restart_uptime,
+                     'timestamp': due.astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%S.%fZ')})
 
     def _archived(self, query, one):
         if not one('From') or not one('To'):
@@ -199,6 +238,20 @@ class StubApi:
                 pass
 
             def _spoiled(self, answer):
+                if answer[0] == 'raw':              # ('raw', bytes): exactly these bytes, then the connection ends
+                    self.wfile.write(answer[1])
+                    self.close_connection = True
+                    return None
+                if answer[0] == 'cut':              # ('cut', status, body, bytes that arrive): the connection ends in the middle
+                    _, status, body, arrive = answer
+                    body = body.encode() if isinstance(body, str) else body
+                    self.send_response(status)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body[:arrive])
+                    self.close_connection = True
+                    return None
                 status, headers, body = (tuple(answer) + ({}, ''))[:3]
                 return self._send(status, body, headers)
 
@@ -236,6 +289,12 @@ class StubApi:
                                    'type': self.headers.get('Content-Type', '')})
                 if stub.fail:
                     return self._spoiled(stub.fail.pop(0))
+                if '/sendCommand/' in url.path and stub.command_answers:
+                    answer = stub.command_answers.pop(0)
+                    if answer == 'drop':
+                        self.close_connection = True
+                        return None
+                    return self._spoiled(answer)
                 if not auth.startswith('Bearer ') or auth[7:] not in stub.tokens:
                     return self._send(401)
                 try:

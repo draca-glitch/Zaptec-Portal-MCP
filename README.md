@@ -9,7 +9,8 @@ Unofficial: not made by, endorsed by or supported by Zaptec. It talks to the Zap
 the API Zaptec publishes at <https://docs.zaptec.com> and nothing else. No call is taken from the
 portal or the app.
 
-**This version only reads.** It cannot pause or resume charging, restart a charger or change a
+**It reads, and it can restart a charger.** The restart is switched off until you switch it on:
+see [Restarting a charger](#restarting-a-charger). It cannot pause or resume charging or change a
 current limit. See [Not built](#not-built).
 
 Python 3.9 or later, standard library only.
@@ -23,12 +24,15 @@ Python 3.9 or later, standard library only.
 | `zaptec_circuits` | The circuits of an installation with their fuse and the chargers on each |
 | `zaptec_chargers` | The chargers: name, serial number, installation, circuit, type |
 | `zaptec_status` | Every charger of an installation as it is now: charging, connected, disconnected, offline, with power and session energy |
-| `zaptec_charger_state` | One charger now: mode, power, session energy, current and voltage per phase, warnings, firmware; `all=true` for every observation |
+| `zaptec_charger_state` | One charger now: mode, power, session energy, current and voltage per phase, warnings, firmware and since when it runs that version; `all=true` for every observation |
 | `zaptec_sessions` | Finished sessions of an installation or a charger for a time range: charger, user, charge card, start, end, kWh |
 | `zaptec_usage` | Zaptec's usage report for a time range: sessions and kWh per user, per charger or per charge card |
-| `zaptec_firmware` | Firmware version per charger, how many run each version, and what Zaptec reports as not up to date |
+| `zaptec_firmware` | Firmware version per charger, how many run each version, and what Zaptec reports as not up to date; `history=true` adds since when each charger runs its version |
+| `zaptec_restart_charger` | Restarts one charger. Without `confirm_token` it only shows what would be sent |
+| `zaptec_write_log` | What was sent from here to change the site, and how each went |
 
-All nine are marked read-only for the client that shows them.
+`zaptec_restart_charger` is marked for the client as a tool that changes things, the other ten as
+read-only.
 
 ## Install
 
@@ -75,12 +79,20 @@ zaptec state P01 --all
 zaptec sessions --month 2026-11
 zaptec sessions --since 2026-11-10 --until 2026-11-13 --charger P01
 zaptec usage --month 2026-11 --by user
-zaptec firmware
+zaptec firmware --history           # with since when each charger runs its version
+zaptec restart P01                  # shows what a restart would do, sends nothing
+zaptec restart P01 --send           # shows it, asks for a typed yes, then sends
+zaptec log                          # what was sent from here
 zaptec forget                       # drop the kept login token
 ```
 
 Answers are JSON. An error is one line on stderr and exit code 1; a mistyped command gets the
-usage text and exit code 2.
+usage text and exit code 2. A restart that was sent and whose outcome is unknown ends with exit
+code 3, a fault in the program itself with 4, an interrupt (Ctrl-C) with 130. An interrupt
+while the answer to a restart is awaited is the unknown outcome, exit code 3, and one during
+the watch after it still gives the result, exit code 0. Where there is no
+stdout, or its reader has gone, what was read is dropped. Only the result of a restart that was
+sent goes to stderr then.
 
 ## Time ranges
 
@@ -94,6 +106,107 @@ usage text and exit code 2.
   `voided` and never in the totals.
 - Where charging needs no authorization, a session has no user and no charge card. Ask for the
   usage per charger then (`--by charger`): per user it is one group without a name.
+
+## Restarting a charger
+
+A restart does what the restart button in Zaptec's portal does. A charge that is running on that
+charger is interrupted.
+
+It is switched off. Put the line `ZAPTEC_WRITES=1` in `~/.config/zaptec-portal/settings.env` to
+switch it on. The line counts only in one of the two settings files, and only in a plain file
+on a disk that nobody but its owner can write (`chmod go-w`). Both files are read, and one yes
+is enough only while nothing in either of them says otherwise. Anything else about the switch
+is a no: another value, another spelling, a second line that is not the same yes, a yes in a
+file that may not hold it, a file that cannot be read or is no text, and something in the
+place of a file that is no plain file. Who may write a file is asked of the file the line was
+read from. A comment line says nothing. In the environment of the process the
+variable does nothing. The files are read again at every preview and every send, the last time
+after the line in the log is written and before the request is made, so taking the line out
+also stops a server that is already running. A program that uses the library and builds its
+settings itself (`Config(writes=True)`) instead of reading the files has switched it on itself.
+
+This is how one restart goes:
+
+1. **A preview.** `zaptec restart P01`, or the tool without `confirm_token`, sends nothing. The
+   charger has to be named in full, by name, serial number or id. Zaptec is asked whether that
+   charger still carries the name and serial number the kept list has for it: the list is kept
+   for an hour (`ZAPTEC_LIST_CACHE`), and a name may have moved to another charger since. Then
+   its state is read anew. The preview shows what it is doing: online or offline, a car charging
+   or connected, or that Zaptec does not say. It also shows the last restart from here in the
+   last 24 hours that left or may have left, with how it went. A try that was refused or never
+   left is not mentioned.
+2. **A yes from a person.** On the command line `--send` shows the preview and asks, and sends
+   after `yes` typed at a terminal. Through MCP the preview comes with a `confirm_token` that is
+   good once, for five minutes, for that charger. The agent is told to show the preview and to
+   call again with the token only after the person said yes. A newer preview replaces the token
+   of an older one.
+3. **One more look.** Before the send, Zaptec is asked again. If the charger no longer carries
+   the name and serial number of the preview, nothing is sent. Nothing is sent either if it went
+   online or offline since, or if its mode changed (no car, a car connected, charging). Those
+   two are all that is compared: one car that left and another that came are not noticed. A
+   preview is good for one send, for ten minutes on the machine's steady clock and on its wall
+   clock (a clock that was set back ends it too), asked when the send is called for and once
+   more after this look. It is good only as it was given: it is compared as it is written out,
+   and the program acts on its own copy of it. No login is made between this look and the send.
+   If the login token runs out in between, nothing is sent and a new preview is needed.
+4. **A line in the log** `~/.local/state/zaptec-portal/writes.jsonl` says the restart is about to
+   be sent. If that line cannot be written, nothing is sent.
+5. **The command is sent once.** It is not repeated after a gateway error, after a 429 or after
+   a token the service turns down.
+6. **The answer is logged**: `accepted`, `refused`, `unknown` or `not_sent`. Accepted is a status
+   that says yes together with an answer whose end arrived and that the program knows as a yes.
+   The end has arrived when the empty line after the headers came and with it the whole length
+   Zaptec gave, or the line that closes an answer sent in chunks. A yes is then nothing at all,
+   or only spaces and line ends; an empty JSON object; or a JSON object that holds a `Code` from
+   200 to 299, as a whole number, and nothing else but `Details` or `Message` in words. What
+   those words say is not read. Refused means Zaptec or the charger turned it down and nothing
+   was done; Zaptec's code 528 at the top of an answer counts as that also when the status says
+   200. Unknown is everything else: no answer came, its end did not arrive or was not marked, it
+   holds more than the program knows of a yes, or it is a fault at Zaptec's end. The charger
+   may have restarted. Do not send it again; read the charger's state. Not sent
+   means the request could not leave this machine, or the switch was taken out at the last
+   moment. If the outcome cannot be written to the log, the error or the result says so; the log
+   then still says `sending` for that try.
+7. **The charger is watched** after an accepted restart, every 15 seconds for up to
+   `ZAPTEC_VERIFY` seconds (45 unless set, because many MCP clients wait 60 seconds for a tool).
+   A look does not wait for a busy service and makes no login, and none is begun more than a
+   second after the wait is over; one that has begun can take as long as one request
+   (`ZAPTEC_TIMEOUT`). `seen: true` means that after the send the charger reported an uptime
+   lower than the one it had reported before. `seen: false` is no proof that it did not
+   restart. A charger that had reported no uptime before is not watched: there is nothing to
+   compare with. A look that is not answered is skipped, and none is made once the login token
+   has less than five minutes left. If no look was answered, the result says that the charger
+   could not be read, and the log gets no `not_seen`. Interrupting the watch with Ctrl-C still
+   gives the result of the send.
+
+`zaptec log` and `zaptec_write_log` show what was sent and how it went. A line that says
+`sending` with nothing after it is a restart whose outcome nobody knows. The next preview for
+that charger says so for 24 hours, also after later tries that were refused, until a later
+restart of that charger was accepted, and as long as the line is among the newest 256 KiB of
+the log.
+
+What these guards are not:
+
+- They stop mistakes. Someone who can run programs as the same user can write the settings
+  file, or point `ZAPTEC_SETTINGS`, `ZAPTEC_SECRETS` or `HOME` at a file of their own.
+- Through MCP the server cannot tell who said yes. The person's yes is asked for by the agent,
+  and by the MCP client where it asks before a tool that is marked as changing things. Keep
+  `zaptec_restart_charger` out of every list of tools that run without a question.
+- Two programs restarting the same charger at the same moment are not kept apart.
+- A refusal is looked for in the status and at the top of the answer. A code that Zaptec wraps
+  deeper inside an answer is not found.
+- The moment a new start is compared with is taken on this machine's clock before the request
+  is made. The pause that keeps requests apart and the connecting come after it, so it is early
+  by as long as those take. The charger's reports carry Zaptec's time: on a machine whose clock
+  is slow, a start from shortly before the send can be taken for one after it.
+- An interrupt (Ctrl-C) between the line in the log and the send leaves the log at `sending`
+  and says nothing more. The next preview calls that try unknown. One that lands while the
+  outcome is written down is said with the outcome.
+- The answer is read as HTTP frames it. What a service sends after the end it announced is not
+  seen, and a `Code` of 200 next to words that say no is a yes. Any other status from 400 to
+  499 than 408 is taken as a refusal.
+- The preview shows the name a charger has in Zaptec. Whether that is the parking spot you mean
+  is for you to know.
 
 ## How it treats Zaptec's service
 
@@ -138,6 +251,24 @@ The files are private to their owner. The folder is too when the client creates 
 carries the client's own name; a folder with another name, set through `ZAPTEC_CACHE_DIR`, keeps
 the access it has.
 
+The log of changes, `~/.local/state/zaptec-portal/writes.jsonl`, is private to its owner too:
+the program makes it so each time it writes. A line holds the time, the login it was sent with,
+the charger's name, serial number and id, the installation's name, how it went, and up to 300
+characters of what Zaptec answered. It is never shortened or removed by the program. The folder
+is private when the program makes it; a folder that is already there keeps the access it has.
+
+The password, and every login token until it has run out, are blanked in what Zaptec answered
+and in error messages before those are cut, shown or logged. They are found character by
+character in these spellings and in any mix of them: as they are, URL-encoded (UTF-8, Latin-1
+or Windows-1252), as JSON escapes, and as HTML entities by name or by number, the Windows-1252
+numbers that browsers accept included. An answer that is a page is shown without its tags, and
+there they are found also where tags stood between their characters. They are not found in
+another encoding (Base64, another character set, an accented letter written as a letter and a
+separate accent), as a named entity that stands for two characters at once, behind more than
+16 zeros in a numbered entity, or cut apart by tags in an answer that is quoted with its tags
+(JSON). They are not looked for in results: a charger that carries the password as its name is
+shown by its name.
+
 The names, e-mail addresses and charging times of the people who use the chargers are personal
 data. Whoever runs this for an installation is responsible for what happens to them.
 
@@ -166,6 +297,18 @@ What the live service does differently from its description, and the client read
 
 Not proven on a live service:
 
+- **The restart, beyond one run.** One restart has been sent to a real charger (a Zaptec Pro,
+  through the MCP server, 10 December 2026): the preview named it, Zaptec answered the command
+  with a yes that held nothing, and the charger reported its new start 118 seconds after the
+  send. So the 45 seconds of `ZAPTEC_VERIFY` are too short to see a Pro come back: give
+  `wait` 150 or more, or set `ZAPTEC_VERIFY`, where the client allows a tool that long. A
+  refused command (Zaptec's code 528, from its documentation), a lost answer and a yes that
+  holds more than nothing have only met the stand-in. Should a yes be something other than
+  nothing, an empty JSON object or a JSON object with only a `Code` from 200 to 299 and words,
+  that restart is reported as unknown although it was done, with the answer in the message and
+  the log (`answer`, the first 300 characters); that is the safe side. The preview
+  asks Zaptec for the one charger (`GET /api/chargers/{id}`) and expects the name and serial
+  number the list gives; the two agreed on that one charger.
 - Installations where charging needs authorization: users and charge cards in sessions and in
   the usage report have only met the stand-in. So has a login that sees several installations.
 - More than one page of anything: the installation has fewer chargers and fewer sessions a
@@ -179,8 +322,8 @@ the content: the content may be something that should not be shown.
 
 ## Not built
 
-- Anything that changes the installation: pause, resume, restart, deauthorize, the available
-  current, charger settings, session priority.
+- Any other change to the installation: pause, resume, deauthorize, a firmware upgrade, the
+  available current, charger settings, session priority.
 - Live updates through Zaptec's message subscriptions.
 - The authorization modes of the Integrations API.
 - The older charge-history call. Zaptec removes it on 1 January 2027; sessions come from the
