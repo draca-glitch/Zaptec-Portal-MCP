@@ -12,7 +12,16 @@ the answer 'drop' closes the connection without a word.
 
 A restart (command 102) that is accepted shows in the state of the charger `restart_lag` seconds
 later, by the clock a test hands over as `clock`: the charger reports its uptime (820) anew,
-as `restart_uptime`. With `restart_lag = None` it never shows."""
+as `restart_uptime`. With `restart_lag = None` it never shows. A pause (506) or a resume (507)
+that is accepted shows `command_lag` seconds later in the same way: the mode (710), the final
+stop (718) and the power (513) are reported anew. The service takes a pause only from a charger
+that is charging and a resume only from one that was paused, and answers anything else with its
+code 528.
+
+POST /api/installation/{id}/update takes the available current, for all phases or per phase, up
+to the maximum of the installation; `updates` records what was taken, `update_answers` holds
+answers to give instead, and with `update_sticks = False` the service says yes and the value
+stays as it was (something else set it again)."""
 import datetime
 import http.server
 import json
@@ -44,9 +53,9 @@ def pascal(value):
 
 
 class Refuse(Exception):
-    def __init__(self, status, title, detail=''):
+    def __init__(self, status, title, detail='', code=None):
         super().__init__(title)
-        self.status, self.title, self.detail = status, title, detail
+        self.status, self.title, self.detail, self.code = status, title, detail, code
 
 
 class StubApi:
@@ -68,6 +77,12 @@ class StubApi:
         self.restart_lag = 20         # seconds until a restart shows in the state; None: never
         self.restart_uptime = '0.002'
         self._restarting = {}         # charger id -> when its new uptime shows
+        self.command_lag = 5          # seconds until a pause or a resume shows in the state; None: never
+        self._turning = {}            # charger id -> (when it shows, the command)
+        self.updates = []             # (installation id, body) of every update that was taken
+        self.update_answers = []      # answers for the next update calls, or 'drop'
+        self.update_sticks = True     # False: the update is answered with a yes and changes nothing
+        self.update_phases = True     # False: the value changes and what the phases show stays
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), self._handler())
         self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
@@ -159,9 +174,36 @@ class StubApi:
                 raise Refuse(404, 'Not Found', 'Charger not found.')
             if body is not None or parts[3] not in ('102', '200', '506', '507', '10001'):
                 raise Refuse(400, 'Bad Request', 'A supported command, without a body.')
+            if parts[3] in ('506', '507'):
+                self._restarted(parts[1])
+                value = {r['stateId']: r['valueAsString'] for r in self.site['states'][parts[1]]}
+                fits = value.get(710) == '3' if parts[3] == '506' else (value.get(710), value.get(718)) == ('5', '1')
+                if not fits:
+                    raise Refuse(500, 'DeviceCommandRejected', 'The charger is not in a state that takes this command.', code=528)
+                if self.command_lag is not None:
+                    self._turning[parts[1]] = (self.clock() + datetime.timedelta(seconds=self.command_lag), parts[3])
             self.commands.append((parts[1], int(parts[3])))
             if parts[3] == '102' and self.restart_lag is not None:
                 self._restarting[parts[1]] = self.clock() + datetime.timedelta(seconds=self.restart_lag)
+            return ''
+        if method == 'POST' and len(parts) == 3 and parts[0] == 'installation' and parts[2] == 'update':
+            row = self._installation(parts[1])
+            phases = ('availableCurrentPhase1', 'availableCurrentPhase2', 'availableCurrentPhase3')
+            known = ('availableCurrent', 'maxCurrent', 'minPowerOfflineMode', 'threeToOnePhaseSwitchCurrent') + phases
+            if not isinstance(body, dict) or not body or any(k not in known for k in body):
+                raise Refuse(400, 'Bad Request', 'One or more of the documented fields.')
+            amps = [v for k, v in body.items() if k.startswith('availableCurrent')]
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= row['maxCurrent'] for v in amps):
+                raise Refuse(400, 'Bad Request', 'Available current is limited to the maximum current of the installation.')
+            if not row['currentUserRoles'] & 2:
+                raise Refuse(403, 'Forbidden', 'Owner or service permissions are required.')
+            self.updates.append((parts[1], body))
+            if self.update_sticks:
+                if 'availableCurrent' in body:
+                    row.update({k: float(body['availableCurrent']) for k in ('availableCurrent',) + (phases if self.update_phases else ())})
+                for k in phases:
+                    if k in body:
+                        row[k] = float(body[k])
             return ''
         if method == 'GET' and parts == ['sessions', 'archived']:
             return self._archived(query, one)
@@ -173,6 +215,13 @@ class StubApi:
         raise Refuse(404, 'Not Found', f'No such call: {method} {path}')
 
     def _restarted(self, cid):
+        turn = self._turning.get(cid)
+        if turn is not None and self.clock() >= turn[0]:
+            del self._turning[cid]
+            rows, at = self.site['states'][cid], turn[0].astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+            new = {710: '5', 718: '1', 513: '0'} if turn[1] == '506' else {710: '3', 718: '0', 513: '7360'}
+            rows[:] = [r for r in rows if r['stateId'] not in new]
+            rows.extend({'chargerId': cid, 'stateId': k, 'stateName': None, 'valueAsString': v, 'timestamp': at} for k, v in new.items())
         due = self._restarting.get(cid)
         if due is None or self.clock() < due:
             return
@@ -289,8 +338,10 @@ class StubApi:
                                    'type': self.headers.get('Content-Type', '')})
                 if stub.fail:
                     return self._spoiled(stub.fail.pop(0))
-                if '/sendCommand/' in url.path and stub.command_answers:
-                    answer = stub.command_answers.pop(0)
+                spoil = (stub.command_answers if '/sendCommand/' in url.path
+                         else stub.update_answers if method == 'POST' and url.path.endswith('/update') else None)
+                if spoil:
+                    answer = spoil.pop(0)
                     if answer == 'drop':
                         self.close_connection = True
                         return None
@@ -300,6 +351,8 @@ class StubApi:
                 try:
                     return self._send(200, stub.api(method, url.path, query, body))
                 except Refuse as e:
+                    if e.code is not None:      # a refusal of the charger: Zaptec's own code next to the status
+                        return self._send(e.status, json.dumps({'Code': e.code, 'Message': e.title, 'Details': e.detail}))
                     return self._send(e.status, json.dumps({'type': 'about:blank', 'title': e.title, 'status': e.status, 'detail': e.detail}))
 
             def do_GET(self):

@@ -49,7 +49,8 @@ class Base(unittest.TestCase):
 class ToolsTest(Base):
     def test_the_tools_there_are_and_which_only_read(self):
         tools = self.rpc('tools/list')['tools']
-        self.assertEqual(sorted(t['name'] for t in tools), sorted(TOOLS + ['zaptec_restart_charger']))
+        self.assertEqual(sorted(t['name'] for t in tools), sorted(TOOLS + ['zaptec_restart_charger', 'zaptec_pause_charging',
+                                                                    'zaptec_resume_charging', 'zaptec_set_available_current']))
         for t in tools:
             if t['name'] in TOOLS:
                 self.assertEqual(t['annotations'], {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})
@@ -151,7 +152,6 @@ class RestartToolTest(Base):
         self.assertEqual(tools['zaptec_restart_charger']['annotations'],
                          {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})
         self.assertEqual(tools['zaptec_restart_charger']['inputSchema']['required'], ['charger'])
-        self.assertEqual([n for n, t in tools.items() if not t['annotations']['readOnlyHint']], ['zaptec_restart_charger'])
 
     def test_while_changes_are_off_there_is_a_preview_and_no_token(self):
         out = self.preview()

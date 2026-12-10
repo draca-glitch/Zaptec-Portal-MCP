@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.3.0 (2026-12-10)
+
+Three more changes to the site, each made as the restart is: off unless `ZAPTEC_WRITES=1`
+stands in a settings file, a preview first, a yes to that preview, a line in the log before the
+send, one send, and accepted, refused or unknown as the outcome.
+
+- **Pause a charge** (`zaptec pause <charger>`, `zaptec_pause_charging`): Zaptec's command 506.
+  Only a charger that is charging gets a preview, since Zaptec refuses a pause in any other
+  state. Afterwards the charger is watched for the stop, a final stop that is set.
+- **Resume a paused charge** (`zaptec resume <charger>`, `zaptec_resume_charging`): Zaptec's
+  command 507. Only a charger that shows as connected, finished, with a final stop set gets a
+  preview.
+- **Set the available current of an installation** (`zaptec current <amps> [installation]`,
+  `zaptec_set_available_current`): one value for all phases, from 0 to the maximum current of
+  the installation. The installation is read anew for the preview and again before the send,
+  and once more afterwards to see whether it shows the new value. A second change within 15
+  minutes of one sent from here is refused, as Zaptec asks.
+- **A tool call with an argument the tool does not have is an error** and runs nothing; the
+  tool schemas say so (`additionalProperties: false`). Before, a misspelt `confirm_token` was
+  ignored and the call was taken for a new preview.
+- A preview and a `confirm_token` are good only for the change they were made for: the token of
+  a restart does not send a pause.
+- In the log of changes the event is `restart`, `pause`, `resume` or `current`; a change of the
+  available current carries `installation_id` and `amps`.
+- **An error on the command line shows names as the terminal can**: a name with å, ä or ö was
+  written as `\xe4`. A login that sees several installations has now been read live.
+- **Checked by an independent party before release**, which found and this version closes: a
+  number of amperes that only claims to be a number, the newest of two reports of the same
+  observation not being the one acted on, digits of other scripts read as a mode, a pause or
+  resume "seen" with a time from before the send, the 15 minutes passing when two programs sent
+  at once, when the log had grown past what is read of it or could not be read, an installation
+  renamed at Zaptec since the list was kept, the number of a refused charger command read as a
+  refusal of an update, and a question that rounded the amperes it asked about.
+- **Not run live**: none of the three has been sent to a real installation. See the README.
+
 ## 0.2.1 (2026-12-10)
 
 - **A restarted charger is watched for 150 seconds by default** (`ZAPTEC_VERIFY`, was 45). The

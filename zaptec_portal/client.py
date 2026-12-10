@@ -9,12 +9,12 @@ Library:
     z.sessions(month='2026-11', installation='garage')      # finished sessions that ended in that month
     z.usage(month='2026-11', installation='garage', by='user')
     plan = z.prepare_restart('P01')                # what a restart would do; nothing is sent
-    z.restart(plan)                                # the one call here that changes something
+    z.restart(plan)                                # sends it; pause/resume and prepare_current/set_current go the same way
 
 CLI (python3 -m zaptec_portal, or the `zaptec` command when installed):
     zaptec installations | installation [name] [--users] | circuits [name] | chargers [name] | status [name]
     zaptec state <charger> [--all] | firmware [name] [--history] | forget
-    zaptec restart <charger> [--send] [--wait S] | log [--limit N]
+    zaptec restart|pause|resume <charger> [--send] [--wait S] | current <amps> [name] [--send] | log [--limit N]
     zaptec sessions (--month YYYY-MM | --since D --until D) [--installation N | --charger C] [--limit N] [--voided]
     zaptec usage (--month YYYY-MM | --since D --until D) [--installation N] [--by user|charger|card]
 
@@ -27,13 +27,15 @@ guidelines ask for: a User-Agent that names this program, the token kept until i
 lists of installations and chargers fetched at most once an hour and kept on disk, the state of a
 charger at most once a minute, a pause between requests, waiting when the service says 429.
 
-Everything reads, except restart(). A read may be repeated without harm, which is why a gateway
-error is tried again. The restart does not go through that path: it is switched off unless
-ZAPTEC_WRITES=1 stands in a settings file, it is written to a log before it is sent, it is sent
-once, and an answer that does not arrive is reported as unknown and never as a reason to send again.
+Everything reads, except restart(), pause(), resume() and set_current(). A read may be repeated
+without harm, which is why a gateway error is tried again. A change does not go through that
+path: it is switched off unless ZAPTEC_WRITES=1 stands in a settings file, it is written to a log
+before it is sent, it is sent once, and an answer that does not arrive is reported as unknown and
+never as a reason to send again.
 """
 import argparse
 import collections
+import contextlib
 import copy
 import dataclasses
 import datetime
@@ -61,6 +63,11 @@ import zoneinfo
 
 from . import __version__
 from .observations import name_of
+
+try:
+    import fcntl
+except ImportError:         # no such lock on this system: the 15 minutes are then asked without it
+    fcntl = None
 
 USER_AGENT = f'Zaptec-Portal-MCP/{__version__}'
 API = 'https://api.zaptec.com'
@@ -93,16 +100,31 @@ VERIFY_STEP = 15.0        # seconds between two looks at a charger that was told
 LOOK_LATE = 1.0           # a look that would start more than this after the wait is over is not made
 MAX_VERIFY = 600.0        # the longest a charger is watched after a restart
 LOG_TAIL = 256 * 1024     # bytes at the end of the log of changes that are read: the newest entries
-LOG_KEYS = ('at', 'user', 'event', 'id', 'charger', 'charger_id', 'device_id', 'installation', 'state', 'answer', 'error', 'waited_s')
+LOG_KEYS = ('at', 'user', 'event', 'id', 'charger', 'charger_id', 'device_id', 'installation', 'installation_id', 'amps', 'state',
+            'answer', 'error', 'waited_s')
 EARLIER_HOURS = 24        # how long the next preview mentions a restart that was sent from here
 PREVIEW_LIFE = 600.0      # seconds a preview is good for the send it describes
 NO_REASON = 'no reason given'
 LOOK_LATER = ('Do not send it again: read the state of the charger in a while, an uptime that began again says it '
               'restarted.')
-RESTART = 102             # the command numbers are Zaptec's
+RESTART, PAUSE, RESUME = 102, 506, 507     # the command numbers are Zaptec's
+COMMANDS = {'restart': RESTART, 'pause': PAUSE, 'resume': RESUME}
+AFTERWARDS = {            # what to do about a change nobody knows the outcome of
+    'restart': LOOK_LATER,
+    'pause': 'Do not send it again: read the state of the charger in a while, a final stop that is set says it was paused.',
+    'resume': 'Do not send it again: read the state of the charger in a while, a final stop that is no longer set says it was resumed.',
+    'current': 'Do not send it again: read the installation in a while, its available current says whether it was done.'}
+WHAT = {'restart': 'the restart of {}', 'pause': 'the pause of charging at {}', 'resume': 'the resume of charging at {}'}
+DONE = {'restart': 'restarted', 'pause': 'been paused', 'resume': 'been resumed'}
+SIGNS = {                 # what a charger shows after a change: in full, in short, and the key of the time in the result
+    'restart': ('a new start (an uptime that began again)', 'a new start', 'restarted_at'),
+    'pause': ('the stop (a final stop that is set)', 'the stop', 'paused_at'),
+    'resume': ('that the stop was lifted (a final stop that is no longer set)', 'the stop being lifted', 'resumed_at')}
+CURRENT_GAP = 900.0       # seconds between two changes of the available current of one installation: Zaptec asks for that
+LOW_CURRENT = 6           # amperes below which no car charges
 ACCEPTED = (200, 201, 202, 204)
 REJECTED = 528            # Zaptec's number for a command the charger turned down, as a status or in the answer
-FIRMWARE, UPTIME = 911, 820
+FIRMWARE, UPTIME, FINAL_STOP = 911, 820, 718
 
 INSTALLATION_TYPES = {0: 'Pro', 1: 'Smart'}
 NETWORKS = {0: 'Unknown', 1: 'IT_1_Phase', 2: 'IT_3_Phase', 3: 'TN_1_Phase', 4: 'TN_3_Phase'}
@@ -426,9 +448,9 @@ def _number(value):
         return value if math.isfinite(value) and abs(value) < 1e15 else None
     if isinstance(value, str):
         text = value.strip()
-        if re.fullmatch(r'-?\d{1,15}', text):
+        if re.fullmatch(r'-?[0-9]{1,15}', text):
             return int(text)
-        if re.fullmatch(r'-?\d{1,15}[.,]\d{1,15}', text):
+        if re.fullmatch(r'-?[0-9]{1,15}[.,][0-9]{1,15}', text):
             return float(text.replace(',', '.'))
     return None
 
@@ -660,8 +682,14 @@ def _observations(rows, device=None):
 
 
 def _summary(observations):
-    """The observations most questions are about, with the numbers as numbers."""
-    value = {o['id']: o.get('value') for o in observations}
+    """The observations most questions are about, with the numbers as numbers. Where the service
+    lists the same observation more than once the newest report counts, as in _observed()."""
+    newest = {}
+    for o in observations:
+        at = parse_time(o.get('at'))
+        if o['id'] not in newest or (at is not None and (newest[o['id']][1] is None or at > newest[o['id']][1])):
+            newest[o['id']] = (o.get('value'), at)
+    value = {k: v for k, (v, _) in newest.items()}
 
     def number(key):
         return _number(value.get(key))
@@ -706,11 +734,50 @@ def _restarted(before, after, sent_at):
     return now_at if now_at > was_at and now_at >= sent_at and now < was else None
 
 
-def _shape(summary):
-    return ('offline' if summary.get('online') is False else 'online') + f', {summary.get("mode") or "mode unknown"}'
+def _turned(command, before, after, sent_at):
+    """When a charger showed what a command asks for, or None: for a restart a new start, for a
+    pause a final stop that is set and no charging, for a resume a final stop that is no longer
+    set. The look before the send had it the other way, so the value itself is the sign; the time
+    is the one the charger gave the value, and True where it gave none or one from before the send."""
+    if command == 'restart':
+        return _restarted(before, after, sent_at)
+    (was, was_at), (now, now_at) = _observed(before, FINAL_STOP), _observed(after, FINAL_STOP)
+    want = command == 'pause'
+    if _flag(was) is want or _flag(now) is not want or (want and _summary(after).get('mode') == 'charging'):
+        return None
+    if was_at is not None and now_at is not None and now_at <= was_at:
+        return None                     # another value under the same or an older time: not a new report
+    return now_at if now_at is not None and now_at >= sent_at else True
 
 
-def _command_outcome(status, text, scrub=None, whole=True):
+def _plain_amps(amps, top):
+    """A number of amperes from 0 to `top` as a plain int or float, or None: no truth value, no
+    text, nothing that only says it is a number, nothing that is not finite. Minus zero is zero."""
+    if type(amps) is int:
+        return amps if 0 <= amps <= top else None
+    if type(amps) is float and math.isfinite(amps) and 0 <= amps <= top:
+        return amps + 0.0
+    return None
+
+
+def _amps(amps):
+    """A number of amperes in words, never rounded: what is shown is what is sent."""
+    return str(int(amps)) if amps == int(amps) else repr(float(amps))
+
+
+def _shows(limits, amps):
+    """Whether the limits of an installation show this available current, for all its phases."""
+    phases = limits.get('available_current_per_phase_a')
+    same = lambda v: type(v) in (int, float) and v == amps  # noqa: E731
+    return same(limits.get('available_current_a')) and (phases is None or all(same(p) for p in phases))
+
+
+def _shape(summary, stop=False):
+    return (('offline' if summary.get('online') is False else 'online') + f', {summary.get("mode") or "mode unknown"}'
+            + ((', a final stop is set' if summary.get('final_stop') else ', no final stop is set') if stop else ''))
+
+
+def _command_outcome(status, text, scrub=None, whole=True, charger=True):
     """What the answer to a command says: ('accepted' | 'refused' | 'unknown', in words; for
     accepted the words are Zaptec's answer as it came, if it said anything). Zaptec's answers
     carry a number of their own next to the status: 200 with a yes, 528 when the charger turned
@@ -724,7 +791,7 @@ def _command_outcome(status, text, scrub=None, whole=True):
     top, said, tidy = _top(text), _said(text, scrub), ' '.join(text.split())
     codes = None if top is None else _codes(top)
     word = scrub(tidy, 300) if scrub else tidy[:300]
-    if status == REJECTED or REJECTED in (codes or ()):
+    if charger and (status == REJECTED or REJECTED in (codes or ())):     # the number is one for commands to a charger
         return 'refused', f'the charger refused it (Zaptec\'s code {REJECTED}): {said}'
     if status in ACCEPTED:
         if not whole:
@@ -748,7 +815,9 @@ def _command_outcome(status, text, scrub=None, whole=True):
     if status == 401:
         return 'refused', 'Zaptec did not take the login token (401): nothing was done. Make a new preview'
     if status == 403:
-        return 'refused', f'Zaptec says this login may not do that (403): {said}. A command needs the owner or service role on the charger'
+        return 'refused', (f'Zaptec says this login may not do that (403): {said}. '
+                           + ('A command needs the owner or service role on the charger' if charger
+                              else 'It needs the owner or service role on the installation'))
     if status == 429:
         return 'refused', 'Zaptec answered with too many requests (429): nothing was done, and a change is not tried again by itself'
     if 400 <= status < 500 and status != 408:
@@ -789,18 +858,27 @@ def _codes(top):
     return [whole(v) for k, v in top if k.strip().lower() == 'code']
 
 
-def read_log(path):
+def read_log(path, strict=False):
     """(the newest entries of the log of changes, oldest first; whether older ones were left unread).
     Only a plain file is read, and only its last LOG_TAIL bytes: what the file is and how large it
-    has grown must not matter. A line that is not an entry of this program is skipped."""
+    has grown must not matter. A line that is not an entry of this program is skipped. With strict
+    a log that is there and cannot be read is an error and not an empty log: a rule that rests
+    on the log must not pass because the log could not be asked."""
+    def unread(why):
+        if strict:
+            raise ZaptecError(f'the log of changes {_plain(path)} cannot be read ({why}): what was sent before is not known')
+        return [], False
+
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    except OSError:
+    except FileNotFoundError:
         return [], False
+    except OSError as e:
+        return unread(e.strerror or type(e).__name__)
     try:
         found = os.fstat(fd)
         if not stat.S_ISREG(found.st_mode):
-            return [], False
+            return unread('it is not a plain file')
         start = max(found.st_size - LOG_TAIL, 0)
         os.lseek(fd, start, os.SEEK_SET)
         data = b''
@@ -809,8 +887,8 @@ def read_log(path):
             if not more:
                 break
             data += more
-    except OSError:
-        return [], False
+    except OSError as e:
+        return unread(e.strerror or type(e).__name__)
     finally:
         os.close(fd)
     entries = []
@@ -825,13 +903,14 @@ def read_log(path):
     return entries, bool(start)
 
 
-def _earlier(entries, charger_id, now):
-    """The last restart of a charger that left from here, or may have, in the last EARLIER_HOURS:
-    {'state', 'at'}. A try that was refused or kept from leaving is none, and hides no earlier one.
-    A line that says sending with nothing after it is an outcome nobody knows."""
+def _earlier(entries, charger_id, now, event='restart', key='charger_id', within=EARLIER_HOURS * 3600):
+    """The last change of one kind to a charger (or, by another key, to an installation) that left
+    from here, or may have, in the last `within` seconds: {'state', 'at'}. A try that was refused
+    or kept from leaving is none, and hides no earlier one. A line that says sending with nothing
+    after it is an outcome nobody knows."""
     tries = {}
     for e in entries:
-        if e.get('event') != 'restart' or e.get('charger_id') != charger_id or not isinstance(e.get('id'), str):
+        if e.get('event') != event or e.get(key) != charger_id or not isinstance(e.get('id'), str):
             continue
         if e['state'] == 'sending':
             tries[e['id']] = {'state': 'unknown', 'at': e.get('at')}
@@ -839,7 +918,7 @@ def _earlier(entries, charger_id, now):
             tries[e['id']]['state'] = e['state']
     for last in reversed(list(tries.values())):
         at = parse_time(last['at'])
-        if last['state'] not in ('refused', 'not_sent') and at is not None and (now - at).total_seconds() < EARLIER_HOURS * 3600:
+        if last['state'] not in ('refused', 'not_sent') and at is not None and (now - at).total_seconds() < within:
             return last
     return None
 
@@ -1489,7 +1568,7 @@ class Zaptec:
             out['not_read'] = f'{len(mine) - MAX_STATUS} more chargers: read them one by one'
         return out
 
-    # ---- the one change: restarting a charger
+    # ---- changes: restarting a charger, pausing and resuming a charge
     def writes_off(self):
         """None while a change may be sent, else why not, in words. Where the settings came from
         files, the switch is read from them again: taking the line out stops a program that is
@@ -1602,39 +1681,91 @@ class Zaptec:
         """What restarting a charger would mean, as the plan restart() takes. Nothing is sent. Zaptec
         is asked whether the charger is still the one the kept list says, its state is read anew,
         and the log of changes is read for a restart sent before."""
+        return self._prepare('restart', charger)
+
+    @_guarded
+    def prepare_pause(self, charger):
+        """What pausing the charge at a charger would mean, as the plan pause() takes. Nothing is
+        sent. Zaptec takes a pause only from a charger that is charging, so only such a charger
+        gets a plan."""
+        return self._prepare('pause', charger)
+
+    @_guarded
+    def prepare_resume(self, charger):
+        """What resuming a paused charge would mean, as the plan resume() takes. Nothing is sent.
+        Zaptec takes a resume only from a charger whose charge was paused (connected, finished,
+        with a final stop set), so only such a charger gets a plan."""
+        return self._prepare('resume', charger)
+
+    def _prepare(self, command, charger):
         row = self._charger(charger, partial=False)
         self._still(row)
         zone = self._zone(row.get('installation_id'))
         now = _summary(self._look(row))
         name = row.get('name') or row.get('device_id') or row['id']
+        if command == 'pause' and now.get('mode') != 'charging':
+            raise ZaptecError(f'{name} is not charging (it is {_shape(now, True)}): Zaptec takes a pause only from a charger '
+                              'that is charging')
+        if command == 'resume' and (now.get('mode'), now.get('final_stop')) != ('connected, finished', True):
+            raise ZaptecError(f'{name} is not paused (it is {_shape(now, True)}): Zaptec takes a resume only from a charger '
+                              'whose charge was paused, which shows as connected, finished, with a final stop set')
         notes = []
         if now.get('online') is False:
-            notes.append('Zaptec has this charger as offline: a restart may not reach it.')
-        if now.get('mode') == 'charging':
-            notes.append('A car is charging here' + (f' ({now["session_kwh"]} kWh so far)' if now.get('session_kwh') is not None else '')
-                         + ': a restart interrupts that.')
+            notes.append(f'Zaptec has this charger as offline: a {command} may not reach it.')
+        so_far = f' ({now["session_kwh"]} kWh so far)' if now.get('session_kwh') is not None else ''
+        if command == 'pause':
+            notes.append(f'A car is charging here{so_far}: a pause stops that, and the car stays connected. Charging starts again '
+                         'only when it is resumed, from here or from Zaptec\'s portal or app.')
+        elif command == 'resume':
+            notes.append('The charge here was paused: a resume lets the car charge again.')
+        elif now.get('mode') == 'charging':
+            notes.append(f'A car is charging here{so_far}: a restart interrupts that.')
         elif now.get('mode') in (None, 'unknown'):
             notes.append('Zaptec does not say what this charger is doing: whether a car is charging here is not known.')
         elif now.get('mode') != 'disconnected':
             notes.append('A car is connected here.')
-        earlier = _earlier(read_log(self.config.log)[0], row['id'], self._clock())
+        earlier = _earlier(read_log(self.config.log)[0], row['id'], self._clock(), command)
         if earlier and earlier['state'] == 'unknown':
-            notes.append(f'A restart of this charger was sent from here at {earlier["at"]} and its outcome is unknown: '
-                         'it may have restarted then.')
+            notes.append(f'A {command} of this charger was sent from here at {earlier["at"]} and its outcome is unknown: '
+                         f'it may have {DONE[command]} then.')
         elif earlier:
-            notes.append(f'A restart of this charger was sent from here at {earlier["at"]} and accepted.')
+            notes.append(f'A {command} of this charger was sent from here at {earlier["at"]} and accepted.')
+        shown_now = ('online', 'mode', 'power_w', 'session_kwh', 'warnings', 'firmware') + (('final_stop',) if command != 'restart' else ())
+        plan = _clean({
+            'command': command, 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'], 'installation': row.get('installation'),
+            'read_at': _local(self._clock(), zone), 'now': _clean({k: now.get(k) for k in shown_now}),
+            'earlier': earlier, 'notes': notes})
+        return self._previewed(plan, row.get('name'), row.get('device_id'))
+
+    def _previewed(self, plan, name, device_id=None):
+        """The plan with whether changes are on and with the key of its preview, and the preview
+        kept: good once, for ten minutes, and retired by a newer one for the same thing."""
         key, off = os.urandom(8).hex(), self.writes_off()
         for old in [k for k, made in self._previews.items()
-                    if self._monotonic() - made['mono'] > PREVIEW_LIFE or made['plan']['id'] == row['id']]:
+                    if self._monotonic() - made['mono'] > PREVIEW_LIFE or made['plan']['id'] == plan['id']]:
             del self._previews[old]
-        plan = _clean({
-            'command': 'restart', 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'], 'installation': row.get('installation'),
-            'read_at': _local(self._clock(), zone),
-            'now': _clean({k: now.get(k) for k in ('online', 'mode', 'power_w', 'session_kwh', 'warnings', 'firmware')}),
-            'earlier': earlier, 'notes': notes, 'writes': 'off: ' + off if off else 'on', '_preview': key})
-        self._previews[key] = {'plan': copy.deepcopy(plan), 'name': row.get('name'), 'device_id': row.get('device_id'),
+        plan = {**plan, 'writes': 'off: ' + off if off else 'on', '_preview': key}
+        self._previews[key] = {'plan': copy.deepcopy(plan), 'name': name, 'device_id': device_id,
                                'mono': self._monotonic(), 'wall': self._clock()}
         return plan
+
+    def _redeemed(self, plan, command, method, fits):
+        """The kept plan of the preview a plan names. A plan is good once, for ten minutes, for the
+        client that made it, for the change it was made for and as that client gave it: what is
+        acted on is the client's own copy."""
+        if type(plan) is not dict or plan.get('command') != command or not _is_id(plan.get('id')) or not fits(plan):
+            raise ZaptecError(f'{method}() takes the plan prepare_{command}() gave, as it gave it')
+        made = self._previews.pop(plan['_preview'], None) if type(plan.get('_preview')) is str else None
+        if (made is None or made['plan']['id'] != plan['id'] or self._monotonic() - made['mono'] > PREVIEW_LIFE
+                or not 0 <= (self._clock() - made['wall']).total_seconds() <= PREVIEW_LIFE):
+            raise ZaptecError(f'{method}() takes the plan of a preview this client made in the last ten minutes, and takes it '
+                              'once: make a new preview')
+        if _written(plan) != _written(made['plan']):
+            raise ZaptecError(f'{method}() takes the plan prepare_{command}() gave, as it gave it: make a new preview')
+        return made
+
+    def _ran_out(self, made):
+        return self._monotonic() - made['mono'] > PREVIEW_LIFE or not 0 <= (self._clock() - made['wall']).total_seconds() <= PREVIEW_LIFE
 
     @_guarded
     def restart(self, plan, wait=None):
@@ -1643,20 +1774,28 @@ class Zaptec:
         start to show. Not seeing it within the wait is not a failure. A plan is good once, for ten
         minutes, for the client that made it, and as that client gave it: what is acted on is the
         client's own copy. The command goes out once, whatever happens after it."""
+        return self._command('restart', plan, wait)
+
+    @_guarded
+    def pause(self, plan, wait=None):
+        """Send the pause a plan from prepare_pause() describes (Zaptec's command 506), then look at
+        the charger for up to `wait` seconds for the stop to show. As restart() in everything else."""
+        return self._command('pause', plan, wait)
+
+    @_guarded
+    def resume(self, plan, wait=None):
+        """Send the resume a plan from prepare_resume() describes (Zaptec's command 507), then look
+        at the charger for up to `wait` seconds for the stop to be lifted. As restart() in
+        everything else."""
+        return self._command('resume', plan, wait)
+
+    def _command(self, command, plan, wait):
         self.writes_on()
         wait = self.config.verify if wait is None else wait
         if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= MAX_VERIFY:
             raise ZaptecError(f'wait is a number of seconds from 0 to {MAX_VERIFY:g}')
-        if not isinstance(plan, dict) or plan.get('command') != 'restart' or not _is_id(plan.get('id')) or not isinstance(plan.get('now'), dict):
-            raise ZaptecError('restart() takes the plan prepare_restart() gave, as it gave it')
-        made = self._previews.pop(plan['_preview'], None) if isinstance(plan.get('_preview'), str) else None
-        if (made is None or made['plan']['id'] != plan['id'] or self._monotonic() - made['mono'] > PREVIEW_LIFE
-                or not 0 <= (self._clock() - made['wall']).total_seconds() <= PREVIEW_LIFE):
-            raise ZaptecError('restart() takes the plan of a preview this client made in the last ten minutes, and takes it '
-                              'once: make a new preview')
-        if _written(plan) != _written(made['plan']):
-            raise ZaptecError('restart() takes the plan prepare_restart() gave, as it gave it: make a new preview')
-        plan = made['plan']
+        made = self._redeemed(plan, command, command, lambda p: isinstance(p.get('now'), dict))
+        plan, stop = made['plan'], command != 'restart'
         row = next((r for r in self._chargers()[0] if r.get('id') == plan['id']), None)
         if row is None:
             raise ZaptecError('the charger of this plan is not among the chargers this login sees: make a new preview')
@@ -1667,98 +1806,258 @@ class Zaptec:
         self._still(row)                    # a login, when one is due, is made here: before the charger is looked at
         before = self._look(row)
         was, now = plan['now'], _summary(before)
-        if (was.get('online'), was.get('mode')) != (now.get('online'), now.get('mode')):
-            raise ZaptecError(f'{name} is not as the preview showed it (it was {_shape(was)}, it is {_shape(now)}): make a new preview')
+        if any(was.get(k) != now.get(k) for k in ('online', 'mode') + (('final_stop',) if stop else ())):
+            raise ZaptecError(f'{name} is not as the preview showed it (it was {_shape(was, stop)}, it is {_shape(now, stop)}): '
+                              'make a new preview')
         self.writes_on()                    # asked again: the looks above took time
-        if self._monotonic() - made['mono'] > PREVIEW_LIFE or not 0 <= (self._clock() - made['wall']).total_seconds() <= PREVIEW_LIFE:
+        if self._ran_out(made):
             raise ZaptecError(f'the preview ran out while {name} was looked at: nothing was sent. Make a new preview')
         token = self._bearer(login=False)   # and none is made after it: the look would be old by the time the command left
         if token is None:
             raise ZaptecError(f'the login ran out while {name} was looked at: nothing was sent. Make a new preview')
-        about = {'event': 'restart', 'id': os.urandom(4).hex(), 'charger': name, 'charger_id': row['id'],
+        about = {'event': command, 'id': os.urandom(4).hex(), 'charger': name, 'charger_id': row['id'],
                  'device_id': row.get('device_id'), 'installation': row.get('installation')}
+        what = WHAT[command].format(name)
         self._log_or_stop({**about, 'state': 'sending'}, zone)
         off = self.writes_off()             # the switch once more, with the line written and before the request
         if off:
             problem = self._log_after({**about, 'state': 'not_sent', 'error': 'changes were switched off'}, zone)
-            raise ZaptecError(f'the restart of {name} was not sent: changes were switched off while it was prepared. {off}'
+            raise ZaptecError(f'{what} was not sent: changes were switched off while it was prepared. {off}'
                               + (f'. {problem} For this try it still says sending.' if problem else ''))
         sent_at = self._clock()
-        answer = self._send_command(cid, RESTART, token, about, zone, f'the restart of {name}')
-        out = _clean({'command': 'restart', 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'],
+        answer = self._send_command(cid, COMMANDS[command], token, about, zone, what)
+        out = _clean({'command': command, 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'],
                       'state': 'accepted', 'answer': self._scrub(answer) or None, 'sent_at': _local(sent_at, zone)})
+        full, short, key = SIGNS[command]
         problem = None
-        try:                                # the restart is a fact by now: nothing that fails from here on may hide it
+        try:                                # the change is a fact by now: nothing that fails from here on may hide it
             self._drop('state-' + cid)
             problem = self._log_after(_clean({**about, 'state': 'accepted', 'answer': out.get('answer')}), zone)
             if problem == LOG_INTERRUPTED:
                 raise KeyboardInterrupt
             if wait > 0:
-                if None in (_number(_observed(before, UPTIME)[0]), _observed(before, UPTIME)[1]):
+                if command == 'restart' and None in (_number(_observed(before, UPTIME)[0]), _observed(before, UPTIME)[1]):
                     at, waited, looks = None, 0.0, 0
                     out['note'] = ('The charger had reported no uptime before the restart, so a new start cannot be told '
                                    'from here: read its state in a while.')
                 else:
-                    at, waited, looks = self._watch(row, before, wait, sent_at)
+                    at, waited, looks = self._watch(row, before, wait, sent_at, command)
                     if at is None and looks:
-                        out['note'] = (f'In {waited:g} s the charger did not report a new start (an uptime that began again). '
-                                       'That is no proof it did not restart: read its state in a while.')
+                        out['note'] = (f'In {waited:g} s the charger did not report {full}. '
+                                       f'That is no proof it did not {command}: read its state in a while.')
                     elif at is None:
-                        out['note'] = (f'In {waited:g} s the charger could not be read once, so nothing is known of a new '
-                                       'start: read its state in a while.')
+                        out['note'] = (f'In {waited:g} s the charger could not be read once, so nothing is known of {short}: '
+                                       'read its state in a while.')
                 out.update(seen=at is not None, waited_s=waited)
-                if at is not None:
-                    out['restarted_at'] = _local(at, zone)
+                if isinstance(at, datetime.datetime):
+                    out[key] = _local(at, zone)
                 if looks:                   # not seen is said of a charger that was read, and of no other
                     problem = self._log_after({**about, 'state': 'seen' if at is not None else 'not_seen', 'waited_s': waited}, zone) or problem
         except KeyboardInterrupt:
-            out['note'] = 'The restart was accepted. What came after it was interrupted: read the state of the charger in a while.'
+            out['note'] = f'The {command} was accepted. What came after it was interrupted: read the state of the charger in a while.'
         except Exception as e:  # noqa: BLE001
-            out['note'] = f'The restart was accepted. Looking at the charger afterwards went wrong ({type(e).__name__}): read its state in a while.'
+            out['note'] = f'The {command} was accepted. Looking at the charger afterwards went wrong ({type(e).__name__}): read its state in a while.'
         if problem:
             out['log_problem'] = problem
         return out
 
     def _send_command(self, cid, number, token, about, zone, what):
-        """One command to a charger, sent once; what Zaptec said with its yes comes back. Whatever
-        goes wrong after it has left is written down and is never a reason for a second try: not
-        a lost answer, not a gateway error, not a token the service turns down, not a 429."""
-        if number != RESTART:
-            raise ZaptecError('the restart is the only command this program sends')
+        """One command to a charger, sent once; what Zaptec said with its yes comes back. Only a
+        restart, a pause and a resume leave from here."""
+        if type(number) is not int or number not in COMMANDS.values():
+            raise ZaptecError('this program does not send that command to a charger: only a restart, a pause and a resume')
+        later = AFTERWARDS[next(k for k, v in COMMANDS.items() if v == number)]
+        return self._send(f'/api/chargers/{cid}/sendCommand/{number}', None, token, about, zone, what, later)
+
+    def _send(self, path, body, token, about, zone, what, later, charger=True):
+        """One change, sent once; what Zaptec said with its yes comes back. Whatever goes wrong
+        after it has left is written down and is never a reason for a second try: not a lost
+        answer, not a gateway error, not a token the service turns down, not a 429."""
         def noted(state, error, message):
             """Write down how it went, and give the message back. Where the line cannot be written
             the message says so: the next preview will call the outcome of this try unknown."""
             problem = self._log_after({**about, 'state': state, 'error': error}, zone)
             return message if not problem else f'{message.rstrip(".")}. {problem} For this try it still says sending.'
 
+        data = None if body is None else json.dumps(body, allow_nan=False).encode()
         try:
-            status, _, text, framed = self._exchange('POST', f'/api/chargers/{cid}/sendCommand/{number}', token=token)
-            outcome, said = _command_outcome(status, text, self._scrub, framed)
+            status, _, text, framed = self._exchange('POST', path, data=data, content_type='application/json' if data else None,
+                                                     token=token)
+            outcome, said = _command_outcome(status, text, self._scrub, framed, charger)
         except ZaptecNotSent as e:
             raise ZaptecError(noted('not_sent', self._scrub(' '.join(str(e).split()), MAX_VALUE),
                                     f'{what} was not sent: {e}')) from None
         except KeyboardInterrupt:
             raise ZaptecUnconfirmed(noted('unknown', 'interrupted while the answer was awaited',
                                           f'{what} was interrupted while the answer of Zaptec was awaited: it may or may '
-                                          f'not have been sent and done. {LOOK_LATER}')) from None
+                                          f'not have been sent and done. {later}')) from None
         except Exception as e:  # noqa: BLE001  also an answer that arrived and could not be read
             raise ZaptecUnconfirmed(noted('unknown', f'no answer that could be read ({type(e).__name__})',
                                           f'{what} was sent, but no answer of Zaptec arrived that could be read '
                                           f'({self._scrub(" ".join(str(e).split()), 200)}): it may or may not have been '
-                                          f'done. {LOOK_LATER}')) from None
+                                          f'done. {later}')) from None
         if outcome == 'accepted':
             return said
         if outcome == 'unknown':
             raise ZaptecUnconfirmed(noted('unknown', said[:MAX_VALUE],
                                           f'{what} was sent and {said}: that does not say whether it was done, it may or '
-                                          f'may not have been. {LOOK_LATER}'))
+                                          f'may not have been. {later}'))
         if status == 401:
             self.forget()
         raise ZaptecError(noted('refused', said[:MAX_VALUE], f'{what} was not done: {said}'))
 
-    def _watch(self, row, before, wait, sent_at):
-        """(when the charger reported a new start or None, seconds waited, looks that were
-        answered). The wait is by the clock, and a look does not sit out what the service asks for
+    # ---- the available current of an installation
+    @contextlib.contextmanager
+    def _one_sender(self, name):
+        """Held while the log is asked about the last change and the line of the next one is
+        written, so that two programs with the same log cannot both find the 15 minutes free. A
+        lock that is held is not waited for."""
+        if fcntl is None:
+            yield
+            return
+        path = self.config.log + '.lock'
+        try:
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as e:
+            raise ZaptecError(f'the log of changes cannot be locked ({e.strerror or e}): nothing is sent without that') from None
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise ZaptecError(f'another change of the available current is being sent from here right now: the one of {name} '
+                                  'was not sent. Make a new preview') from None
+            yield
+        finally:
+            os.close(fd)
+
+    @_guarded
+    def installation_id(self, which=None):
+        """The id of the installation a name, a part of it or an id stands for."""
+        return self._installation(which)['id']
+
+    def _current_now(self, iid, row):
+        """The current limits of an installation as Zaptec has them now: asked for, whatever is
+        kept. The answer must be about this installation, under the name the kept list has for it."""
+        details = self._details(iid, False)
+        if details.get('id') != row['id']:
+            raise ZaptecError('Zaptec was asked about that installation and answered about another one or about none: nothing is done')
+        if details.get('name') != row.get('name'):
+            self._drop('installations')
+            raise ZaptecError('the list of installations kept here was out of date: Zaptec now has that installation as '
+                              f'{_text(details.get("name")) or "something else"}. The list is read again: make a new preview')
+        return _clean({k: details.get(k) for k in ('available_current_a', 'available_current_per_phase_a', 'max_current_a',
+                                                   'available_current_mode', 'load_balancing')})
+
+    def _too_soon(self, iid, name):
+        entries, more = read_log(self.config.log, strict=True)
+        if more:                            # the log grew past what is read of it: the 15 minutes must be inside that part
+            first = next((t for t in (parse_time(e.get('at')) for e in entries) if t is not None), None)
+            if first is None or (self._clock() - first).total_seconds() < CURRENT_GAP:
+                raise ZaptecError(f'the log of changes {_plain(self.config.log)} grew faster than it can be read back: whether '
+                                  f'the available current of {name} was changed in the last 15 minutes is not known from it')
+        last = _earlier(entries, iid, self._clock(), 'current', 'installation_id', CURRENT_GAP)
+        if last:
+            raise ZaptecError(f'a change of the available current of {name} left from here at {last["at"]}'
+                              + (', and its outcome is unknown' if last['state'] in ('unknown', 'sending') else '')
+                              + ': Zaptec asks for at most one in 15 minutes. Make a new preview after that')
+
+    @_guarded
+    def prepare_current(self, amps, installation=None):
+        """What setting the available current of an installation would mean, as the plan
+        set_current() takes: one value in amperes for all phases, from 0 to the maximum of the
+        installation. Nothing is sent. The installation is read anew."""
+        row = self._installation(installation)
+        iid, zone, name = self._uuid(row['id']), self._zone(row['id']), row.get('name') or row['id']
+        now = self._current_now(iid, row)
+        top = _number(now.get('max_current_a'))
+        if top is None or top <= 0:
+            raise ZaptecError(f'Zaptec does not say the maximum current of {name}: no available current is set without it')
+        amps = _plain_amps(amps, top)
+        if amps is None:
+            raise ZaptecError(f'the available current is a number of amperes from 0 to {top:g}, the maximum current of {name}')
+        if _shows(now, amps):
+            raise ZaptecError(f'{name} already has {_amps(amps)} A as its available current: there is nothing to change')
+        self._too_soon(row['id'], name)
+        notes = ['Zaptec balances the installation anew at once: the cars that are charging get more or less within seconds.',
+                 'Zaptec asks for at most one change of this in 15 minutes, so the next one from here waits that long. A load '
+                 'balancer or another system that steers this installation sets its own value again, and is not seen from here.']
+        if amps < LOW_CURRENT:
+            notes.append(f'Below {LOW_CURRENT} A no car charges: this stops all charging at the installation until the value is raised again.')
+        plan = {'command': 'current', 'installation': name, 'id': row['id'], 'read_at': _local(self._clock(), zone), 'now': now,
+                'set': {'available_current_a': amps}, 'notes': notes}
+        return self._previewed(plan, row.get('name'))
+
+    @_guarded
+    def set_current(self, plan):
+        """Send the available current a plan from prepare_current() describes, then read the
+        installation once more: seen says whether it shows the new value. A plan is good once, for
+        ten minutes, for the client that made it and as that client gave it. The change goes out
+        once, whatever happens after it, and not within 15 minutes of the one before."""
+        self.writes_on()
+        made = self._redeemed(plan, 'current', 'set_current',
+                              lambda p: isinstance(p.get('now'), dict) and isinstance(p.get('set'), dict))
+        plan = made['plan']
+        amps = plan['set']['available_current_a']
+        row = next((r for r in self._installations()[0] if r.get('id') == plan['id']), None)
+        if row is None:
+            raise ZaptecError('the installation of this plan is not among the installations this login sees: make a new preview')
+        iid, zone, name = self._uuid(row['id']), self._zone(row['id']), row.get('name') or row['id']
+        if row.get('name') != made['name']:
+            raise ZaptecError(f'the installation the preview showed as {plan["installation"]} is {name} at Zaptec by now: make a new preview')
+        now = self._current_now(iid, row)   # a login, when one is due, is made here
+        if _plain_amps(amps, _number(now.get('max_current_a')) or 0) != amps or type(amps) not in (int, float):
+            raise ZaptecError('set_current() takes the plan prepare_current() gave, as it gave it: make a new preview')
+        if _written(now) != _written(plan['now']):
+            raise ZaptecError(f'{name} is not as the preview showed it (its available current was '
+                              f'{plan["now"].get("available_current_a")} A, it is {now.get("available_current_a")} A, or another '
+                              'of its limits changed): make a new preview')
+        self.writes_on()
+        if self._ran_out(made):
+            raise ZaptecError(f'the preview ran out while {name} was looked at: nothing was sent. Make a new preview')
+        token = self._bearer(login=False)
+        if token is None:
+            raise ZaptecError(f'the login ran out while {name} was looked at: nothing was sent. Make a new preview')
+        about = {'event': 'current', 'id': os.urandom(4).hex(), 'installation': name, 'installation_id': row['id'], 'amps': amps}
+        what = f'the change of the available current of {name} to {_amps(amps)} A'
+        with self._one_sender(name):        # the 15 minutes are asked and the line is written as one step
+            self._too_soon(row['id'], name)
+            self._log_or_stop({**about, 'state': 'sending'}, zone)
+        off = self.writes_off()
+        if off:
+            problem = self._log_after({**about, 'state': 'not_sent', 'error': 'changes were switched off'}, zone)
+            raise ZaptecError(f'{what} was not sent: changes were switched off while it was prepared. {off}'
+                              + (f'. {problem} For this try it still says sending.' if problem else ''))
+        sent_at = self._clock()
+        answer = self._send(f'/api/installation/{iid}/update', {'availableCurrent': amps}, token, about, zone, what,
+                            AFTERWARDS['current'], charger=False)
+        out = _clean({'command': 'current', 'installation': name, 'id': row['id'], 'state': 'accepted',
+                      'answer': self._scrub(answer) or None, 'sent_at': _local(sent_at, zone), 'set_a': amps})
+        problem = None
+        try:                                # the change is a fact by now: nothing that fails from here on may hide it
+            for kept in (f'installation-{iid}', f'installation-{iid}-users', 'installations'):
+                self._drop(kept)
+            problem = self._log_after(_clean({**about, 'state': 'accepted', 'answer': out.get('answer')}), zone)
+            if problem == LOG_INTERRUPTED:
+                raise KeyboardInterrupt
+            after = self._current_now(iid, row)
+            seen = _shows(after, amps)
+            out.update(now=after, seen=seen)
+            if not seen:
+                out['note'] = (f'Zaptec said yes, and the installation shows {after.get("available_current_a")} A: another system '
+                               'may have set its own value again, or the change does not show yet. Read the installation in a while.')
+            problem = self._log_after({**about, 'state': 'seen' if seen else 'not_seen'}, zone) or problem
+        except KeyboardInterrupt:
+            out['note'] = 'The change was accepted. What came after it was interrupted: read the installation in a while.'
+        except Exception as e:  # noqa: BLE001
+            out['note'] = f'The change was accepted. Reading the installation afterwards went wrong ({type(e).__name__}): read it in a while.'
+        if problem:
+            out['log_problem'] = problem
+        return out
+
+    def _watch(self, row, before, wait, sent_at, command='restart'):
+        """(when the charger showed what the command asks for or None, seconds waited, looks that
+        were answered). The wait is by the clock, and a look does not sit out what the service asks for
         and makes no login: it is skipped."""
         start, looks = self._monotonic(), 0
         while (left := wait - (self._monotonic() - start)) > 0.001:
@@ -1766,7 +2065,7 @@ class Zaptec:
             if self._monotonic() - start > wait + LOOK_LATE:        # the sleep ran long: the wait is over, no look begins now
                 break
             try:
-                at = _restarted(before, self._look(row, patient=False), sent_at)
+                at = _turned(command, before, self._look(row, patient=False), sent_at)
             except ZaptecError:             # a charger that is starting may not answer, and the service may not either
                 continue
             looks += 1
@@ -1909,29 +2208,55 @@ def shown(plan):
     return {k: v for k, v in plan.items() if not k.startswith('_')}
 
 
-def _restart_asked(z, args):
-    """The preview; with --send the preview and a question on the terminal, then the restart when the answer is yes."""
+def _asked(z, args, prepare, send, question):
+    """The preview; with --send the preview and a question on the terminal, then the change when the answer is yes."""
     if not args.send:
-        return shown(z.prepare_restart(args.charger))
+        return shown(prepare())
     if not _terminal():
         raise ZaptecError('--send asks for a yes at a terminal and this is not one: nothing was sent')
     z.writes_on()
-    plan = z.prepare_restart(args.charger)
+    plan = prepare()
     _emit(shown(plan), sys.stderr)
     try:                                    # what was typed before the question was shown is no answer to it
         import termios
         termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     except Exception:  # noqa: BLE001  no terminal queue to empty: nothing was typed ahead into one either
         pass
-    print(f'Restart {json.dumps(plan["charger"])} now? Type yes to send it: ', end='', file=sys.stderr, flush=True)
+    print(f'{question(plan)} Type yes to send it: ', end='', file=sys.stderr, flush=True)
     if _typed().strip() != 'yes':
         raise ZaptecError('not sent: the answer was not yes')
-    return z.restart(plan, wait=args.wait)
+    return send(plan)
+
+
+def _change_asked(z, args):
+    if args.command == 'current':
+        return _asked(z, args, lambda: z.prepare_current(args.amps, args.installation), z.set_current,
+                      lambda plan: f'Set the available current of {json.dumps(plan["installation"])} to {_amps(plan["set"]["available_current_a"])} A now?')
+    if args.command == 'pause':
+        return _asked(z, args, lambda: z.prepare_pause(args.charger), lambda plan: z.pause(plan, wait=args.wait),
+                      lambda plan: f'Pause charging at {json.dumps(plan["charger"])} now?')
+    if args.command == 'resume':
+        return _asked(z, args, lambda: z.prepare_resume(args.charger), lambda plan: z.resume(plan, wait=args.wait),
+                      lambda plan: f'Resume charging at {json.dumps(plan["charger"])} now?')
+    return _asked(z, args, lambda: z.prepare_restart(args.charger), lambda plan: z.restart(plan, wait=args.wait),
+                  lambda plan: f'Restart {json.dumps(plan["charger"])} now?')
+
+
+def _one_line(e):
+    """An error as one line the terminal can show: a name with letters beyond ASCII stays readable
+    where the terminal takes them, and is escaped where it does not or does not say."""
+    text = ' '.join(str(e).split())
+    try:
+        encoding = getattr(sys.stderr, 'encoding', None) or 'ascii'
+        return text.encode(encoding, 'backslashreplace').decode(encoding)
+    except (LookupError, UnicodeError):
+        return text.encode('ascii', 'backslashreplace').decode()
 
 
 def _run(argv):
     parser = argparse.ArgumentParser(prog='zaptec', description='Read a Zaptec charging installation through the published API, '
-                                     'and restart a charger where ZAPTEC_WRITES=1 allows.')
+                                     'and where ZAPTEC_WRITES=1 allows: restart a charger, pause or resume a charge, set the '
+                                     'available current of an installation.')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('installations', help='the installations this login sees')
     one = sub.add_parser('installation', help='one installation with its settings')
@@ -1958,10 +2283,16 @@ def _run(argv):
             ranged.add_argument('--voided', action='store_true', help='show voided sessions too')
         else:
             ranged.add_argument('--by', default='user', choices=list(GROUPS))
-    again = sub.add_parser('restart', help='restart one charger; only shows what would be sent unless --send is given')
-    again.add_argument('charger', help='its name, serial number or id, in full')
-    again.add_argument('--send', action='store_true', help='show it, ask on the terminal, then send it')
-    again.add_argument('--wait', type=float, help='seconds to watch the charger afterwards (default ZAPTEC_VERIFY, 0 = do not watch)')
+    for name, text in (('restart', 'restart one charger'), ('pause', 'pause the charge at one charger'),
+                       ('resume', 'resume a charge that was paused')):
+        again = sub.add_parser(name, help=text + '; only shows what would be sent unless --send is given')
+        again.add_argument('charger', help='its name, serial number or id, in full')
+        again.add_argument('--send', action='store_true', help='show it, ask on the terminal, then send it')
+        again.add_argument('--wait', type=float, help='seconds to watch the charger afterwards (default ZAPTEC_VERIFY, 0 = do not watch)')
+    amps = sub.add_parser('current', help='set the available current of an installation; only shows what would be sent unless --send is given')
+    amps.add_argument('amps', type=float, help='amperes for all phases, from 0 to the maximum current of the installation')
+    amps.add_argument('installation', nargs='?')
+    amps.add_argument('--send', action='store_true', help='show it, ask on the terminal, then send it')
     sub.add_parser('log', help='the changes that were sent from here').add_argument('--limit', type=int, default=20)
     sub.add_parser('forget', help='drop the kept login token')
     args = parser.parse_args(argv)
@@ -1977,22 +2308,23 @@ def _run(argv):
             'chargers': lambda: z.chargers(args.installation),
             'status': lambda: z.status(args.installation),
             'firmware': lambda: z.firmware(args.installation, history=args.history),
-            'restart': lambda: _restart_asked(z, args),
+            'restart': lambda: _change_asked(z, args), 'pause': lambda: _change_asked(z, args),
+            'resume': lambda: _change_asked(z, args), 'current': lambda: _change_asked(z, args),
             'log': lambda: z.write_log(args.limit),
             'state': lambda: z.state(args.charger, everything=args.all),
             'sessions': lambda: z.sessions(args.month, args.since, args.until, args.installation, args.charger, args.limit, args.voided),
             'usage': lambda: z.usage(args.month, args.since, args.until, args.installation, args.by),
         }[args.command]()
     except ZaptecUnconfirmed as e:          # sent, and nobody knows how it went: not the same as an error before anything left
-        print('zaptec: ' + ' '.join(str(e).split()).encode('ascii', 'backslashreplace').decode(), file=sys.stderr)
+        print('zaptec: ' + _one_line(e), file=sys.stderr)
         return 3
     except ZaptecError as e:
-        print('zaptec: ' + ' '.join(str(e).split()).encode('ascii', 'backslashreplace').decode(), file=sys.stderr)
+        print('zaptec: ' + _one_line(e), file=sys.stderr)
         return 1
     except Exception as e:  # noqa: BLE001  a fault of the program itself: still one line, and its own exit code
         print(f'zaptec: a fault in the program itself ({type(e).__name__})', file=sys.stderr)
         return 4
-    _emit(out, must=args.command == 'restart' and args.send)
+    _emit(out, must=args.command in ('restart', 'pause', 'resume', 'current') and args.send)
     return 0
 
 
