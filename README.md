@@ -96,12 +96,14 @@ zaptec forget                       # drop the kept login token
 ```
 
 Answers are JSON. An error is one line on stderr and exit code 1; a mistyped command gets the
-usage text and exit code 2. A restart that was sent and whose outcome is unknown ends with exit
-code 3, a fault in the program itself with 4, an interrupt (Ctrl-C) with 130. An interrupt
-while the answer to a restart is awaited is the unknown outcome, exit code 3, and one during
-the watch after it still gives the result, exit code 0. Where there is no
-stdout, or its reader has gone, what was read is dropped. Only the result of a restart that was
-sent goes to stderr then.
+usage text and exit code 2. A change (restart, pause, resume, current) that was sent and whose
+outcome is unknown ends with exit code 3, a fault in the program itself with 4, an interrupt
+(Ctrl-C) with 130. An interrupt while the answer to a change is awaited is the unknown outcome,
+exit code 3, and one during the watch or the read-back after it still gives the result, exit
+code 0. Where there is no stdout, or its reader has gone, what was read is dropped. Only the
+result of a change that was sent goes to stderr then. The question before a change, like an
+error, shows names with letters such as å, ä, ö where the terminal can show them, and escapes
+them where it cannot.
 
 ## Time ranges
 
@@ -159,7 +161,8 @@ This is how one restart goes:
    and the program acts on its own copy of it. No login is made between this look and the send.
    If the login token runs out in between, nothing is sent and a new preview is needed.
 4. **A line in the log** `~/.local/state/zaptec-portal/writes.jsonl` says the restart is about to
-   be sent. If that line cannot be written, nothing is sent.
+   be sent. If that line cannot be written, nothing is sent. The log must be a plain file under
+   its own name; a symbolic link in its place is refused.
 5. **The command is sent once.** It is not repeated after a gateway error, after a 429 or after
    a token the service turns down.
 6. **The answer is logged**: `accepted`, `refused`, `unknown` or `not_sent`. Accepted is a status
@@ -231,7 +234,10 @@ connected and does not charge again until the charge is resumed, from here or fr
 portal or app. Zaptec takes a pause only from a charger that is charging, so any other charger
 gets an error instead of a preview, and a charger that stopped charging between the preview and
 the yes needs a new preview. Afterwards the charger is watched as after a restart, and seen
-means it reported the stop: a final stop that is set.
+means it reported the stop: a final stop that is set, and a mode that says it does not charge
+(a mode that cannot be read is no sign). Where Zaptec lists the mode or the final stop more
+than once without a time and the values differ, which one is the newest is not known: the
+state counts as not known, and neither a pause nor a resume gets a preview.
 
 **Resume** (`zaptec resume`, `zaptec_resume_charging`) is Zaptec's command 507. Zaptec takes it
 only from a charger whose charge was paused, which shows as connected, finished, with a final
@@ -248,11 +254,32 @@ shows what is set now; if that changed before the yes, a new preview is needed. 
 installation is read once more, and seen says whether it shows the new value.
 
 - Zaptec asks for at most one change of the available current in 15 minutes. A second one from
-  here within that time is refused, by the log of changes (a log that cannot be read, or grew
-  past what is read of it within that time, refuses too; two programs that share the log
-  cannot both send): one whose outcome is unknown counts,
-  one that was refused does not. Changes made by other programs or in the portal are not in
-  that log.
+  here within that time is refused. Every change that left this machine counts: accepted,
+  unknown, and refused too, since a service that answers no may still have taken it; only one
+  that never left (`not_sent`) does not. A change made by this program itself is counted by the
+  machine's steady clock, so setting the wall clock forward does not free it, nor does a log
+  that was deleted. Changes of other programs on the machine are counted by the times in the
+  log of changes: a time ahead of the clock counts as just now, and a line that may be such a
+  change but cannot be read as one (cut off, without a time, changed by hand) counts as made
+  when the log was last written. A log that cannot be read, or that grew past what is read of
+  it within that time or with no time in what is read, refuses too. Ids are compared without
+  regard to the case of their letters.
+- Two programs that use the same log cannot both send within the 15 minutes, also when they
+  reach the log under different names (a link to its folder, a hard link): the log file itself
+  is locked while it is read and the `sending` line is written, with `flock` on Linux, macOS and
+  the BSDs and with `msvcrt.locking` on Windows (written for Windows, not run there). Where the
+  system offers neither, no available current is changed, and the error says why. The log must
+  be a plain file under its own name: a log path that is a symbolic link is refused. A lock that
+  is held is not waited for: that change is not sent, with a message saying another one is being
+  sent; any other failure of the lock says which error it was. Version 0.3.0 kept its lock in
+  a separate `writes.jsonl.lock`, which is no longer used and may be deleted.
+- A refused change of the available current says that Zaptec refused it and what the
+  installation shows after the refusal, read anew. A 429 on it is Zaptec's own limit, with the
+  wait Zaptec named. Changes made by other programs elsewhere or in the portal are not in the log.
+- What the rule does not catch: another program on the same machine after the wall clock was set
+  forward by 15 minutes or more (only this program's own changes are counted on the steady
+  clock), and an installation whose limits change between the last read before the send and the
+  send itself.
 - Where a load balancer or an energy system steers the installation through Zaptec, it sets
   its own value again, sooner or later. Nothing here sees that system. A yes after which the
   old value still stands is reported as accepted and not seen, with a note.

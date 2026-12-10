@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.3.1 (2026-12-10)
+
+The 15-minute rule for the available current, made to hold where it did not.
+
+- **The lock is on the log of changes itself**, no longer on a file beside it named after it.
+  Two programs that reach the same log under two names (a link to its folder, a hard link)
+  could both send; now the log file is opened and locked while it is read for the last change
+  and the `sending` line is written. `flock` on Linux, macOS and the BSDs, `msvcrt.locking` on
+  Windows (not run there). Where the system has neither, no available current is changed and
+  the error says why; before, the check then ran without a lock. The old `writes.jsonl.lock` is
+  no longer used and may be deleted.
+- **The log must be a plain file under its own name**: a symbolic link in its place is refused
+  for every change, also one that points nowhere or to a device.
+- **A lock that fails for another reason than being held says which error it was**, instead of
+  "another change is being sent right now".
+- **A refused change of the available current counts for the 15 minutes**, as an accepted and
+  an unknown one do: a service that answers no may have taken it. Only one that never left
+  (`not_sent`) does not count. The message no longer says "nothing was done": it says Zaptec
+  refused it and what the installation shows, read anew after the refusal. A 429 on the change
+  is called Zaptec's own limit, with the wait it names.
+- **A change made by this program is counted on the steady clock**, so a wall clock set forward
+  or a deleted log does not free the 15 minutes for it. In the log, a time ahead of the clock
+  counts as just now, and a line that may be such a change but cannot be read as one (cut off,
+  without a time, changed by hand) counts as made when the log was last written. A log that
+  outgrew what is read of it with no time in that part refuses.
+- **Ids of installations and chargers are read in lower case**, from the service and in the
+  log, so the same id in capital letters is the same id.
+- **Undated reports that disagree say nothing**: where Zaptec lists the mode or the final stop
+  of a charger more than once without a time and with different values, the state is not known
+  and neither a pause nor a resume gets a preview. A pause is seen only with a mode that says
+  the charger does not charge; a mode that cannot be read is no sign.
+- **The question before a change shows names with å, ä, ö** as the terminal can, for restart,
+  pause, resume and current, as error lines already did.
+- The README now says that exit code 3 and the result on stderr hold for all four changes.
+
 ## 0.3.0 (2026-12-10)
 
 Three more changes to the site, each made as the restart is: off unless `ZAPTEC_WRITES=1`

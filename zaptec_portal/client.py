@@ -66,8 +66,12 @@ from .observations import name_of
 
 try:
     import fcntl
-except ImportError:         # no such lock on this system: the 15 minutes are then asked without it
+except ImportError:         # not on Windows: msvcrt's lock is taken there
     fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 USER_AGENT = f'Zaptec-Portal-MCP/{__version__}'
 API = 'https://api.zaptec.com'
@@ -121,6 +125,9 @@ SIGNS = {                 # what a charger shows after a change: in full, in sho
     'pause': ('the stop (a final stop that is set)', 'the stop', 'paused_at'),
     'resume': ('that the stop was lifted (a final stop that is no longer set)', 'the stop being lifted', 'resumed_at')}
 CURRENT_GAP = 900.0       # seconds between two changes of the available current of one installation: Zaptec asks for that
+HELD = frozenset({errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES})     # what a lock that someone else holds fails with
+LOCK_BYTE = 2 ** 31 - 2   # where msvcrt's lock sits in the log: past anything a log grows to, so no read of it is kept out
+SETTLED = ('disconnected', 'connected, waiting', 'connected, finished')     # modes of a charger that is known not to charge
 LOW_CURRENT = 6           # amperes below which no car charges
 ACCEPTED = (200, 201, 202, 204)
 REJECTED = 528            # Zaptec's number for a command the charger turned down, as a status or in the answer
@@ -165,6 +172,9 @@ class ZaptecUnconfirmed(ZaptecError):
 
 class ZaptecNotSent(ZaptecError):
     """A request that never left this machine: nothing listened at the address, or its name was not found."""
+
+
+_SENT_HERE = {}             # (steady clock, installation id) -> when this process sent a change of its available current
 
 
 # ---------------------------------------------------------------- configuration
@@ -405,6 +415,11 @@ def _is_id(value):
     return isinstance(value, str) and bool(_UUID.fullmatch(value))
 
 
+def _id(value):
+    """An id of the service in lower case: the same id in other letters is the same id."""
+    return value.lower() if isinstance(value, str) else value
+
+
 def _zone_named(name):
     if not isinstance(name, str) or not name:
         return None
@@ -621,7 +636,7 @@ def _installation_row(r):
     address = ', '.join(p for p in (_text(r.get('address')), place) if p)
     phases = [r.get(f'availablecurrentphase{n}') for n in (1, 2, 3)]
     return _clean({
-        'id': r.get('id'), 'name': r.get('name'), 'address': address or None, 'type': _name(INSTALLATION_TYPES, r.get('installationtype')),
+        'id': _id(r.get('id')), 'name': r.get('name'), 'address': address or None, 'type': _name(INSTALLATION_TYPES, r.get('installationtype')),
         'active': r.get('active'), 'time_zone': _str(r.get('timezoneiananame')), 'chargers': r.get('activechargercount'),
         'max_current_a': r.get('maxcurrent'), 'available_current_a': r.get('availablecurrent'),
         'available_current_per_phase_a': phases if any(p is not None for p in phases) else None,
@@ -648,8 +663,8 @@ def _installation_details(r, users):
 
 def _charger_row(r):
     return _clean({
-        'id': r.get('id'), 'name': r.get('name'), 'device_id': r.get('deviceid'), 'installation': r.get('installationname'),
-        'installation_id': r.get('installationid'), 'circuit_id': r.get('circuitid'), 'type': _name(DEVICE_TYPES, r.get('devicetype')),
+        'id': _id(r.get('id')), 'name': r.get('name'), 'device_id': r.get('deviceid'), 'installation': r.get('installationname'),
+        'installation_id': _id(r.get('installationid')), 'circuit_id': _id(r.get('circuitid')), 'type': _name(DEVICE_TYPES, r.get('devicetype')),
         'active': r.get('active'), 'online': r.get('isonline'), 'mode': _name(MODES, r.get('operatingmode')),
         'authorization_required': r.get('isauthorizationrequired'), 'warnings': r.get('warnings') or None,
         'your_roles': _roles(r.get('currentuserroles'))})
@@ -659,8 +674,8 @@ def _circuit_row(r):
     chargers = r.get('chargers') if isinstance(r.get('chargers'), list) else []
     active = r.get('isactive') if r.get('isactive') is not None else r.get('active')
     return _clean({
-        'id': r.get('id'), 'name': r.get('name'), 'max_current_a': r.get('maxcurrent'), 'active': active,
-        'chargers': [_clean({'id': c.get('id'), 'name': c.get('name'), 'device_id': c.get('deviceid'), 'active': c.get('active'),
+        'id': _id(r.get('id')), 'name': r.get('name'), 'max_current_a': r.get('maxcurrent'), 'active': active,
+        'chargers': [_clean({'id': _id(c.get('id')), 'name': c.get('name'), 'device_id': c.get('deviceid'), 'active': c.get('active'),
                              'type': _name(DEVICE_TYPES, c.get('devicetype'))}) for c in chargers if isinstance(c, dict)]})
 
 
@@ -683,13 +698,11 @@ def _observations(rows, device=None):
 
 def _summary(observations):
     """The observations most questions are about, with the numbers as numbers. Where the service
-    lists the same observation more than once the newest report counts, as in _observed()."""
-    newest = {}
+    lists the same observation more than once, it counts as _observed() says."""
+    reports = collections.defaultdict(list)
     for o in observations:
-        at = parse_time(o.get('at'))
-        if o['id'] not in newest or (at is not None and (newest[o['id']][1] is None or at > newest[o['id']][1])):
-            newest[o['id']] = (o.get('value'), at)
-    value = {k: v for k, (v, _) in newest.items()}
+        reports[o['id']].append(o)
+    value = {k: _observed(rows, k)[0] for k, rows in reports.items()}
 
     def number(key):
         return _number(value.get(key))
@@ -715,10 +728,13 @@ def _newest(observations, zone):
 
 def _observed(observations, number):
     """(value, when the charger reported it) of one observation; a charger reports a value when it
-    changes. Where the service lists the same observation more than once, the newest report counts."""
+    changes. Where the service lists the same observation more than once, the newest report counts;
+    reports without a time that do not agree say nothing: which of them is the newest is not known."""
     rows = [(o.get('value'), parse_time(o.get('at'))) for o in observations if o.get('id') == number]
     dated = [row for row in rows if row[1] is not None]
-    return max(dated, key=lambda row: row[1]) if dated else rows[0] if rows else (None, None)
+    if dated:
+        return max(dated, key=lambda row: row[1])
+    return rows[0] if len({value for value, _ in rows}) == 1 else (None, None)
 
 
 def _restarted(before, after, sent_at):
@@ -738,12 +754,14 @@ def _turned(command, before, after, sent_at):
     """When a charger showed what a command asks for, or None: for a restart a new start, for a
     pause a final stop that is set and no charging, for a resume a final stop that is no longer
     set. The look before the send had it the other way, so the value itself is the sign; the time
-    is the one the charger gave the value, and True where it gave none or one from before the send."""
+    is the one the charger gave the value, and True where it gave none or one from before the send.
+    A pause is seen only with a mode that says the charger does not charge: one that cannot be read
+    proves nothing."""
     if command == 'restart':
         return _restarted(before, after, sent_at)
     (was, was_at), (now, now_at) = _observed(before, FINAL_STOP), _observed(after, FINAL_STOP)
     want = command == 'pause'
-    if _flag(was) is want or _flag(now) is not want or (want and _summary(after).get('mode') == 'charging'):
+    if _flag(was) is want or _flag(now) is not want or (want and _summary(after).get('mode') not in SETTLED):
         return None
     if was_at is not None and now_at is not None and now_at <= was_at:
         return None                     # another value under the same or an older time: not a new report
@@ -774,7 +792,8 @@ def _shows(limits, amps):
 
 def _shape(summary, stop=False):
     return (('offline' if summary.get('online') is False else 'online') + f', {summary.get("mode") or "mode unknown"}'
-            + ((', a final stop is set' if summary.get('final_stop') else ', no final stop is set') if stop else ''))
+            + ((', whether a final stop is set is not known' if summary.get('final_stop') is None
+                else ', a final stop is set' if summary.get('final_stop') else ', no final stop is set') if stop else ''))
 
 
 def _command_outcome(status, text, scrub=None, whole=True, charger=True):
@@ -812,12 +831,16 @@ def _command_outcome(status, text, scrub=None, whole=True, charger=True):
         if odd != 200:
             return 'unknown', f'Zaptec answered {status} with its own code {"that is no number" if odd is None else odd} ({word})'
         return 'unknown', f'Zaptec answered {status} with a yes and with more than this program knows of a yes ({word})'
+    if not charger and 400 <= status < 500 and status != 408:     # a refused update may have been taken: nothing says it was not
+        return 'refused', {401: 'it did not take the login token (401). Make a new preview',
+                           403: f'this login may not do that (403): {said}. It needs the owner or service role on the installation',
+                           429: 'it answered with too many requests (429): that is its own limit on how often this is changed'
+                           }.get(status, f'it answered {status}: {said}')
     if status == 401:
         return 'refused', 'Zaptec did not take the login token (401): nothing was done. Make a new preview'
     if status == 403:
         return 'refused', (f'Zaptec says this login may not do that (403): {said}. '
-                           + ('A command needs the owner or service role on the charger' if charger
-                              else 'It needs the owner or service role on the installation'))
+                           'A command needs the owner or service role on the charger')
     if status == 429:
         return 'refused', 'Zaptec answered with too many requests (429): nothing was done, and a change is not tried again by itself'
     if 400 <= status < 500 and status != 408:
@@ -870,37 +893,54 @@ def read_log(path, strict=False):
         return [], False
 
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        lines, more, _ = _read_tail(path)
     except FileNotFoundError:
         return [], False
     except OSError as e:
         return unread(e.strerror or type(e).__name__)
+    return _entries(lines), more
+
+
+def _read_tail(path):
+    """_tail() of the log of changes at `path`, opened to read."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
     try:
-        found = os.fstat(fd)
-        if not stat.S_ISREG(found.st_mode):
-            return unread('it is not a plain file')
-        start = max(found.st_size - LOG_TAIL, 0)
-        os.lseek(fd, start, os.SEEK_SET)
-        data = b''
-        while len(data) < LOG_TAIL:
-            more = os.read(fd, LOG_TAIL - len(data))
-            if not more:
-                break
-            data += more
-    except OSError as e:
-        return unread(e.strerror or type(e).__name__)
+        return _tail(fd)
     finally:
         os.close(fd)
+
+
+def _tail(fd):
+    """(the lines in the last LOG_TAIL bytes of the log, whether something stands before them, when
+    the log was last written). Only a plain file is read: what the file is and how large it has
+    grown must not matter."""
+    found = os.fstat(fd)
+    if not stat.S_ISREG(found.st_mode):
+        raise OSError(errno.EINVAL, 'it is not a plain file')
+    start = max(found.st_size - LOG_TAIL, 0)
+    os.lseek(fd, start, os.SEEK_SET)
+    data = b''
+    while len(data) < LOG_TAIL:
+        more = os.read(fd, LOG_TAIL - len(data))
+        if not more:
+            break
+        data += more
+    lines = data.split(b'\n')[1 if start else 0:]     # the first piece is the end of a line that began earlier
+    return [raw.decode('utf-8', 'replace') for raw in lines], bool(start), datetime.datetime.fromtimestamp(found.st_mtime, UTC)
+
+
+def _entries(lines):
+    """The lines of the log that are entries of this program, with what may be passed on of them."""
     entries = []
-    for raw in data.split(b'\n')[1 if start else 0:]:      # the first piece is the end of a line that began earlier
+    for raw in lines:
         try:
-            entry = json.loads(raw.decode('utf-8', 'replace'))
+            entry = json.loads(raw)
         except (ValueError, RecursionError):
             continue
         if isinstance(entry, dict) and isinstance(entry.get('event'), str) and isinstance(entry.get('state'), str):
             entries.append({k: _plain(entry[k])[:MAX_VALUE] if isinstance(entry[k], str) else entry[k] for k in LOG_KEYS
                             if isinstance(entry.get(k), str) or (not isinstance(entry.get(k), str) and _number(entry.get(k)) is not None)})
-    return entries, bool(start)
+    return entries
 
 
 def _earlier(entries, charger_id, now, event='restart', key='charger_id', within=EARLIER_HOURS * 3600):
@@ -910,7 +950,7 @@ def _earlier(entries, charger_id, now, event='restart', key='charger_id', within
     after it is an outcome nobody knows."""
     tries = {}
     for e in entries:
-        if e.get('event') != event or e.get(key) != charger_id or not isinstance(e.get('id'), str):
+        if e.get('event') != event or _id(e.get(key)) != _id(charger_id) or not isinstance(e.get('id'), str):
             continue
         if e['state'] == 'sending':
             tries[e['id']] = {'state': 'unknown', 'at': e.get('at')}
@@ -921,6 +961,48 @@ def _earlier(entries, charger_id, now, event='restart', key='charger_id', within
         if last['state'] not in ('refused', 'not_sent') and at is not None and (now - at).total_seconds() < within:
             return last
     return None
+
+
+_STATES = ('sending', 'accepted', 'refused', 'unknown', 'not_sent', 'seen', 'not_seen')
+
+
+def _named(text, key):
+    found = re.search(r'"%s"\s*:\s*"([^"\\]*)"' % key, text)
+    return found.group(1) if found else None
+
+
+def _last_current(lines, iid, now, written):
+    """The newest change of the available current of one installation in the lines of the log that
+    left from here, or may have, less than CURRENT_GAP before `now`: {'state', 'at'}, or None.
+    Every try counts but one that never left (not_sent), a refused one too: the service may have
+    taken it all the same. A time ahead of `now` counts as now. A line that may be such a change
+    and cannot be read as one (cut off, without a time that can be read, changed by hand) counts as
+    made when the log was last written (`written`, state 'unreadable')."""
+    tries, iid = {}, iid.lower()
+    for raw in lines:
+        if not raw.strip():
+            continue
+        try:
+            e = json.loads(raw)
+        except (ValueError, RecursionError):
+            e = None
+        if not isinstance(e, dict):         # what it is about is looked for in the text itself
+            event, installation = _named(raw, 'event'), _named(raw, 'installation_id')
+            if (event is None or event == 'current') and (installation is None or installation.lower() == iid):
+                tries[object()] = {'state': 'unreadable', 'at': written}
+            continue
+        event, installation, state = e.get('event'), e.get('installation_id'), e.get('state')
+        if (isinstance(event, str) and event != 'current') or (isinstance(installation, str) and installation.lower() != iid):
+            continue
+        if event != 'current' or not isinstance(installation, str) or state not in _STATES:
+            tries[object()] = {'state': 'unreadable', 'at': written}
+        elif state == 'sending':
+            at = parse_time(e.get('at'))
+            tries[e['id'] if isinstance(e.get('id'), str) else object()] = {'state': 'unknown' if at else 'unreadable', 'at': at or written}
+        elif isinstance(e.get('id'), str) and e['id'] in tries:
+            tries[e['id']]['state'] = state
+    counted = [t for t in tries.values() if t['state'] != 'not_sent' and (now - t['at']).total_seconds() < CURRENT_GAP]
+    return max(counted, key=lambda t: t['at']) if counted else None
 
 
 def _session_row(r, zone):
@@ -1219,21 +1301,25 @@ class Zaptec:
     def _wait(self, headers, already):
         """Seconds to wait after a 429: never less than the service asks for, longer each time, never
         in step with others. A wait of more than MAX_WAIT is not sat out: the call gives up and says so."""
-        raw = (headers.get('Retry-After') or '').strip()
-        asked = 1.0
-        if re.fullmatch(r'\d{1,9}', raw):
-            asked = float(raw)
-        elif raw:
-            try:
-                at = email.utils.parsedate_to_datetime(raw)
-                asked = ((at if at.tzinfo else at.replace(tzinfo=UTC)) - self._clock()).total_seconds()
-            except (TypeError, ValueError, IndexError, OverflowError):
-                pass
-        asked = max(asked, 1.0)
+        asked = self._retry_after(headers)
+        asked = max(1.0 if asked is None else asked, 1.0)
         if asked > MAX_WAIT:
             raise ZaptecError(f'Zaptec answers with too many requests (429) and asks for a wait of {math.ceil(asked)} seconds: '
                               'not waited for here, try again after that')
         return min(asked * 2 ** already * (1 + random.random() / 4), MAX_WAIT)
+
+    def _retry_after(self, headers):
+        """The seconds a 429 asks to wait (Retry-After as seconds or as a date), or None where it names none."""
+        raw = (headers.get('Retry-After') or '').strip()
+        if re.fullmatch(r'\d{1,9}', raw):
+            return float(raw)
+        if raw:
+            try:
+                at = email.utils.parsedate_to_datetime(raw)
+                return ((at if at.tzinfo else at.replace(tzinfo=UTC)) - self._clock()).total_seconds()
+            except (TypeError, ValueError, IndexError, OverflowError):
+                pass
+        return None
 
     @_guarded
     def login(self):
@@ -1445,7 +1531,7 @@ class Zaptec:
             rows = self._call('GET', f'/api/chargerFirmware/installation/{iid}')
             if not isinstance(rows, list):
                 raise ZaptecError('Zaptec answered the firmware list with something that is not a list')
-            return [_clean({'charger': names.get(r.get('chargerid')), 'device_id': r.get('deviceid'), 'online': r.get('isonline'),
+            return [_clean({'charger': names.get(_id(r.get('chargerid'))), 'device_id': r.get('deviceid'), 'online': r.get('isonline'),
                             'version': r.get('currentversion'), 'available': r.get('availableversion'), 'up_to_date': r.get('isuptodate')})
                     for r in rows if isinstance(r, dict)]
 
@@ -1610,24 +1696,48 @@ class Zaptec:
                               f'{_text(now.get("name")) or _text(now.get("device_id")) or "something else"}. '
                               'The list is read again: make a new preview')
 
-    def _log(self, entry, zone=None):
+    def _open_log(self):
+        """The log of changes, opened to add to it. Only a plain file under its own name: not a
+        link at the end of the path, not a device or a pipe; made 600 in a folder made 700, and a
+        file that was just made is made to last."""
         path = self.config.log
-        entry = {k: self._scrub(v) if k in ('error', 'answer') and isinstance(v, str) else v for k, v in entry.items()}
-        line = json.dumps({'at': _local(self._clock(), zone or UTC), 'user': self.config.user, **entry}, ensure_ascii=False) + '\n'
-        data = line.encode('utf-8', 'backslashreplace')
-        if os.path.lexists(path) and not os.path.isfile(path):
-            raise OSError(errno.EINVAL, 'it is not a plain file')          # a device or a pipe keeps nothing
+        if os.path.lexists(path) and not stat.S_ISREG(os.lstat(path).st_mode):
+            raise OSError(errno.EINVAL, 'it is not a plain file')          # a link, a device or a pipe
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         new = not os.path.lexists(path)
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_BINARY', 0), 0o600)
         try:
             found = os.fstat(fd)
             if not stat.S_ISREG(found.st_mode):
                 raise OSError(errno.EINVAL, 'it is not a plain file')
             if found.st_mode & 0o077 and hasattr(os, 'geteuid') and found.st_uid == os.geteuid():
                 os.fchmod(fd, 0o600)
-            if found.st_size and os.pread(fd, 1, found.st_size - 1) != b'\n':
-                data = b'\n' + data               # what stands there is half a line: this one starts on its own
+            if new and os.name != 'nt':     # a file that was just made lasts only when its folder knows of it
+                folder = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    os.fsync(folder)
+                finally:
+                    os.close(folder)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _log(self, entry, zone=None, fd=None):
+        """One line at the end of the log of changes, through `fd` where the log is open already."""
+        entry = {k: self._scrub(v) if k in ('error', 'answer') and isinstance(v, str) else v for k, v in entry.items()}
+        line = json.dumps({'at': _local(self._clock(), zone or UTC), 'user': self.config.user, **entry}, ensure_ascii=False) + '\n'
+        data = line.encode('utf-8', 'backslashreplace')
+        own = fd is None
+        if own:
+            fd = self._open_log()
+        try:
+            found = os.fstat(fd)
+            if found.st_size:
+                os.lseek(fd, found.st_size - 1, os.SEEK_SET)
+                if os.read(fd, 1) != b'\n':
+                    data = b'\n' + data           # what stands there is half a line: this one starts on its own
             written = os.write(fd, data)
             if written != len(data):
                 try:                        # half a line is taken out again, unless another program wrote meanwhile
@@ -1638,29 +1748,24 @@ class Zaptec:
                 raise OSError(errno.ENOSPC, 'the line did not go in whole')
             os.fsync(fd)
         finally:
-            os.close(fd)
-        if new:                             # a file that was just made lasts only when its folder knows of it
-            folder = os.open(os.path.dirname(path), os.O_RDONLY)
-            try:
-                os.fsync(folder)
-            finally:
-                os.close(folder)
+            if own:
+                os.close(fd)
 
-    def _log_or_stop(self, entry, zone):
+    def _log_or_stop(self, entry, zone, fd=None):
         """The line that says a change is about to be sent. Without it nothing is sent."""
         try:
-            self._log(entry, zone)
+            self._log(entry, zone, fd)
         except OSError as e:
-            self._log_after({**entry, 'state': 'not_sent', 'error': 'the line before it could not be written'}, zone)
+            self._log_after({**entry, 'state': 'not_sent', 'error': 'the line before it could not be written'}, zone, fd)
             raise ZaptecError(f'the log of changes {_plain(self.config.log)} cannot be written ({e.strerror or e}): '
                               'nothing is sent without it') from None
 
-    def _log_after(self, entry, zone):
+    def _log_after(self, entry, zone, fd=None):
         """A line about something already sent, or not sent after all. A log that fails now must
         not hide what happened, and neither must an interrupt at this moment: the problem comes
         back as text."""
         try:
-            self._log(entry, zone)
+            self._log(entry, zone, fd)
         except KeyboardInterrupt:
             return LOG_INTERRUPTED
         except Exception as e:  # noqa: BLE001
@@ -1881,12 +1986,12 @@ class Zaptec:
 
         data = None if body is None else json.dumps(body, allow_nan=False).encode()
         try:
-            status, _, text, framed = self._exchange('POST', path, data=data, content_type='application/json' if data else None,
+            status, headers, text, framed = self._exchange('POST', path, data=data, content_type='application/json' if data else None,
                                                      token=token)
             outcome, said = _command_outcome(status, text, self._scrub, framed, charger)
         except ZaptecNotSent as e:
-            raise ZaptecError(noted('not_sent', self._scrub(' '.join(str(e).split()), MAX_VALUE),
-                                    f'{what} was not sent: {e}')) from None
+            raise ZaptecNotSent(noted('not_sent', self._scrub(' '.join(str(e).split()), MAX_VALUE),
+                                      f'{what} was not sent: {e}')) from None
         except KeyboardInterrupt:
             raise ZaptecUnconfirmed(noted('unknown', 'interrupted while the answer was awaited',
                                           f'{what} was interrupted while the answer of Zaptec was awaited: it may or may '
@@ -1904,30 +2009,48 @@ class Zaptec:
                                           f'may not have been. {later}'))
         if status == 401:
             self.forget()
-        raise ZaptecError(noted('refused', said[:MAX_VALUE], f'{what} was not done: {said}'))
+        if not charger and status == 429:
+            wait = self._retry_after(headers)
+            said += f', and it asks for a wait of {math.ceil(wait)} s' if wait is not None else ', and it names no wait'
+        raise ZaptecError(noted('refused', said[:MAX_VALUE], f'{what} was not done: {said}' if charger else f'Zaptec refused {what}: {said}'))
 
     # ---- the available current of an installation
     @contextlib.contextmanager
     def _one_sender(self, name):
-        """Held while the log is asked about the last change and the line of the next one is
-        written, so that two programs with the same log cannot both find the 15 minutes free. A
-        lock that is held is not waited for."""
-        if fcntl is None:
-            yield
-            return
-        path = self.config.log + '.lock'
+        """The log of changes, open and locked while it is asked about the last change and the
+        line of the next one is written: two programs with the same log, under whatever name,
+        cannot both find the 15 minutes free. The lock is the system's own on the file (flock, or
+        msvcrt's on Windows); a lock that is held is not waited for, and where there is no lock
+        no current is changed."""
+        if fcntl is None and msvcrt is None:
+            raise ZaptecError(f'this system offers no lock on a file, and without one two programs could both change the available '
+                              f'current of {name} within the 15 minutes: it was not sent')
         try:
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            fd = self._open_log()
         except OSError as e:
-            raise ZaptecError(f'the log of changes cannot be locked ({e.strerror or e}): nothing is sent without that') from None
+            raise ZaptecError(f'the log of changes {_plain(self.config.log)} cannot be opened ({e.strerror or e}): '
+                              'nothing is sent without it') from None
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise ZaptecError(f'another change of the available current is being sent from here right now: the one of {name} '
-                                  'was not sent. Make a new preview') from None
-            yield
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    os.lseek(fd, LOCK_BYTE, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as e:
+                if e.errno in HELD:
+                    raise ZaptecError(f'another change of the available current is being sent from here right now: the one of {name} '
+                                      'was not sent. Make a new preview') from None
+                raise ZaptecError(f'the log of changes {_plain(self.config.log)} cannot be locked '
+                                  f'({errno.errorcode.get(e.errno, e.errno)}: {e.strerror or e}): the change of the available '
+                                  f'current of {name} was not sent') from None
+            try:
+                yield fd
+            finally:
+                if fcntl is None:           # flock ends with the descriptor; msvcrt's lock is let go first
+                    with contextlib.suppress(OSError):
+                        os.lseek(fd, LOCK_BYTE, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         finally:
             os.close(fd)
 
@@ -1949,17 +2072,36 @@ class Zaptec:
         return _clean({k: details.get(k) for k in ('available_current_a', 'available_current_per_phase_a', 'max_current_a',
                                                    'available_current_mode', 'load_balancing')})
 
-    def _too_soon(self, iid, name):
-        entries, more = read_log(self.config.log, strict=True)
+    def _too_soon(self, iid, name, fd=None):
+        """Refuses a change of the available current of an installation within 15 minutes of one
+        that left from here, or may have: one of this process by the steady clock, the others by
+        the times in the log of changes (through `fd` where the log is open already)."""
+        mine = _SENT_HERE.get((self._monotonic, _id(iid)))
+        if mine is not None and self._monotonic() - mine < CURRENT_GAP:
+            raise ZaptecError(f'a change of the available current of {name} left from this program '
+                              f'{self._monotonic() - mine:.0f} s ago: Zaptec asks for at most one in 15 minutes. Make a new preview after that')
+        try:
+            lines, more, written = _read_tail(self.config.log) if fd is None else _tail(fd)
+        except FileNotFoundError:
+            lines, more, written = [], False, None
+        except OSError as e:
+            raise ZaptecError(f'the log of changes {_plain(self.config.log)} cannot be read ({e.strerror or type(e).__name__}): '
+                              'what was sent before is not known') from None
+        now = self._clock()
         if more:                            # the log grew past what is read of it: the 15 minutes must be inside that part
-            first = next((t for t in (parse_time(e.get('at')) for e in entries) if t is not None), None)
-            if first is None or (self._clock() - first).total_seconds() < CURRENT_GAP:
+            first = next((t for t in (parse_time(e.get('at')) for e in _entries(lines)) if t is not None), None)
+            if first is None or (now - first).total_seconds() < CURRENT_GAP:
                 raise ZaptecError(f'the log of changes {_plain(self.config.log)} grew faster than it can be read back: whether '
                                   f'the available current of {name} was changed in the last 15 minutes is not known from it')
-        last = _earlier(entries, iid, self._clock(), 'current', 'installation_id', CURRENT_GAP)
+        last = _last_current(lines, iid, now, written)
+        if last and last['state'] == 'unreadable':
+            raise ZaptecError(f'a line in the log of changes {_plain(self.config.log)} cannot be read, and it may be a change of the '
+                              f'available current of {name}: it counts as made when the log was last written '
+                              f'({_local(last["at"], UTC)}). Zaptec asks for at most one in 15 minutes. Make a new preview after that')
         if last:
-            raise ZaptecError(f'a change of the available current of {name} left from here at {last["at"]}'
-                              + (', and its outcome is unknown' if last['state'] in ('unknown', 'sending') else '')
+            raise ZaptecError(f'a change of the available current of {name} left from here at {_local(last["at"], UTC)}'
+                              + {'unknown': ', and its outcome is unknown', 'refused': ', and Zaptec refused it, which may still '
+                                 'have taken it'}.get(last['state'], '')
                               + ': Zaptec asks for at most one in 15 minutes. Make a new preview after that')
 
     @_guarded
@@ -2020,17 +2162,28 @@ class Zaptec:
             raise ZaptecError(f'the login ran out while {name} was looked at: nothing was sent. Make a new preview')
         about = {'event': 'current', 'id': os.urandom(4).hex(), 'installation': name, 'installation_id': row['id'], 'amps': amps}
         what = f'the change of the available current of {name} to {_amps(amps)} A'
-        with self._one_sender(name):        # the 15 minutes are asked and the line is written as one step
-            self._too_soon(row['id'], name)
-            self._log_or_stop({**about, 'state': 'sending'}, zone)
+        here = (self._monotonic, row['id'])
+        with self._one_sender(name) as fd:  # the 15 minutes are asked and the line is written as one step
+            self._too_soon(row['id'], name, fd)
+            self._log_or_stop({**about, 'state': 'sending'}, zone, fd)
+            _SENT_HERE[here] = self._monotonic()
         off = self.writes_off()
         if off:
+            _SENT_HERE.pop(here, None)
             problem = self._log_after({**about, 'state': 'not_sent', 'error': 'changes were switched off'}, zone)
             raise ZaptecError(f'{what} was not sent: changes were switched off while it was prepared. {off}'
                               + (f'. {problem} For this try it still says sending.' if problem else ''))
         sent_at = self._clock()
-        answer = self._send(f'/api/installation/{iid}/update', {'availableCurrent': amps}, token, about, zone, what,
-                            AFTERWARDS['current'], charger=False)
+        try:
+            answer = self._send(f'/api/installation/{iid}/update', {'availableCurrent': amps}, token, about, zone, what,
+                                AFTERWARDS['current'], charger=False)
+        except ZaptecNotSent:
+            _SENT_HERE.pop(here, None)
+            raise
+        except ZaptecUnconfirmed:
+            raise
+        except ZaptecError as e:            # refused: what the installation shows now is said with it
+            raise ZaptecError(f'{str(e).rstrip(".")}. {self._shows_now(iid, row)}') from None
         out = _clean({'command': 'current', 'installation': name, 'id': row['id'], 'state': 'accepted',
                       'answer': self._scrub(answer) or None, 'sent_at': _local(sent_at, zone), 'set_a': amps})
         problem = None
@@ -2054,6 +2207,18 @@ class Zaptec:
         if problem:
             out['log_problem'] = problem
         return out
+
+    def _shows_now(self, iid, row):
+        """What an installation shows as its available current after a refused change, in words."""
+        try:
+            for kept in (f'installation-{iid}', f'installation-{iid}-users', 'installations'):
+                self._drop(kept)
+            shown = self._current_now(iid, row).get('available_current_a')
+        except Exception as e:  # noqa: BLE001
+            return (f'What the installation shows now could not be read ({type(e).__name__}): read it in a while. The change '
+                    'counts for the 15 minutes all the same')
+        shown = f'{_amps(shown)} A' if type(shown) in (int, float) else 'no available current'
+        return f'The installation shows {shown} now. The change counts for the 15 minutes all the same'
 
     def _watch(self, row, before, wait, sent_at, command='restart'):
         """(when the charger showed what the command asks for or None, seconds waited, looks that
@@ -2222,7 +2387,7 @@ def _asked(z, args, prepare, send, question):
         termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
     except Exception:  # noqa: BLE001  no terminal queue to empty: nothing was typed ahead into one either
         pass
-    print(f'{question(plan)} Type yes to send it: ', end='', file=sys.stderr, flush=True)
+    print(_shown_here(f'{question(plan)} Type yes to send it: '), end='', file=sys.stderr, flush=True)
     if _typed().strip() != 'yes':
         raise ZaptecError('not sent: the answer was not yes')
     return send(plan)
@@ -2231,21 +2396,25 @@ def _asked(z, args, prepare, send, question):
 def _change_asked(z, args):
     if args.command == 'current':
         return _asked(z, args, lambda: z.prepare_current(args.amps, args.installation), z.set_current,
-                      lambda plan: f'Set the available current of {json.dumps(plan["installation"])} to {_amps(plan["set"]["available_current_a"])} A now?')
+                      lambda plan: f'Set the available current of {json.dumps(plan["installation"], ensure_ascii=False)} to {_amps(plan["set"]["available_current_a"])} A now?')
     if args.command == 'pause':
         return _asked(z, args, lambda: z.prepare_pause(args.charger), lambda plan: z.pause(plan, wait=args.wait),
-                      lambda plan: f'Pause charging at {json.dumps(plan["charger"])} now?')
+                      lambda plan: f'Pause charging at {json.dumps(plan["charger"], ensure_ascii=False)} now?')
     if args.command == 'resume':
         return _asked(z, args, lambda: z.prepare_resume(args.charger), lambda plan: z.resume(plan, wait=args.wait),
-                      lambda plan: f'Resume charging at {json.dumps(plan["charger"])} now?')
+                      lambda plan: f'Resume charging at {json.dumps(plan["charger"], ensure_ascii=False)} now?')
     return _asked(z, args, lambda: z.prepare_restart(args.charger), lambda plan: z.restart(plan, wait=args.wait),
-                  lambda plan: f'Restart {json.dumps(plan["charger"])} now?')
+                  lambda plan: f'Restart {json.dumps(plan["charger"], ensure_ascii=False)} now?')
 
 
 def _one_line(e):
-    """An error as one line the terminal can show: a name with letters beyond ASCII stays readable
-    where the terminal takes them, and is escaped where it does not or does not say."""
-    text = ' '.join(str(e).split())
+    """An error as one line the terminal can show."""
+    return _shown_here(' '.join(str(e).split()))
+
+
+def _shown_here(text):
+    """Text as stderr can show it: a name with letters beyond ASCII stays readable where the
+    terminal takes them, and is escaped where it does not or does not say."""
     try:
         encoding = getattr(sys.stderr, 'encoding', None) or 'ascii'
         return text.encode(encoding, 'backslashreplace').decode(encoding)

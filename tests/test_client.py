@@ -69,6 +69,7 @@ class Base(unittest.TestCase):
         self.cache = os.path.join(self.tmp.name, 'cache')
         self.log = os.path.join(self.tmp.name, 'state', 'writes.jsonl')
         self.t = FakeTime()
+        client._SENT_HERE.clear()              # what this process sent is kept per process: each test is a process of its own
         self.stub.clock = self.t.clock
         self.z = self.new()
 
@@ -1237,7 +1238,7 @@ class RestartTest(Base):
 
         with mock.patch.object(client.os, 'fsync', side_effect=fsync):
             self.w.restart(plan)
-        self.assertEqual(synced, [False, True, False])          # the line before the send, the folder, the line after
+        self.assertEqual(synced, [True, False, False])          # the folder of the new log, the line before the send, the line after
 
     def test_an_answer_about_another_charger_stops_the_preview(self):
         self.w.chargers()
@@ -1551,11 +1552,11 @@ class RestartTest(Base):
                 self.uptime(uid(102), '100.5')
                 plan, log, lines = w.prepare_restart('P02'), w._log, []
 
-                def once(entry, zone=None):
+                def once(entry, zone=None, *rest):
                     lines.append(entry['state'])
                     if len(lines) > 1:
                         raise KeyboardInterrupt
-                    log(entry, zone)
+                    log(entry, zone, *rest)
 
                 self.stub.command_answers = [answer]
                 with mock.patch.object(w, '_log', side_effect=once):
@@ -1575,11 +1576,11 @@ class RestartTest(Base):
         self.uptime(uid(102), '100.5')
         plan, log, lines = w.prepare_restart('P02'), w._log, []
 
-        def once(entry, zone=None):
+        def once(entry, zone=None, *rest):
             lines.append(entry['state'])
             if len(lines) > 1:
                 raise OSError(28, 'No space left on device')
-            log(entry, zone)
+            log(entry, zone, *rest)
 
         with mock.patch.object(w, '_log', side_effect=once), mock.patch.object(w, '_watch', side_effect=KeyboardInterrupt):
             out = w.restart(plan)
@@ -1667,11 +1668,11 @@ class RestartTest(Base):
                 w = self.new(writes=True, verify=0)
                 plan, log, lines = w.prepare_restart('P02'), w._log, []
 
-                def once(entry, zone=None):
+                def once(entry, zone=None, *rest):
                     lines.append(entry['state'])
                     if len(lines) > 1:
                         raise OSError(28, 'No space left on device')
-                    log(entry, zone)
+                    log(entry, zone, *rest)
 
                 self.stub.command_answers = [answer]
                 with mock.patch.object(w, '_log', side_effect=once), self.assertRaisesRegex(kind, 'log of changes .* still says sending'):
@@ -1764,11 +1765,11 @@ class RestartTest(Base):
         w = self.new(writes=False, switch_files=(path,))
         plan, log, lines = w.prepare_restart('P02'), w._log, []
 
-        def once_then_off(entry, zone=None):
+        def once_then_off(entry, zone=None, *rest):
             lines.append(entry['state'])
             if len(lines) > 1:
                 raise OSError(28, 'No space left on device')
-            log(entry, zone)
+            log(entry, zone, *rest)
             os.remove(path)
 
         with mock.patch.object(w, '_log', side_effect=once_then_off), \
@@ -1899,8 +1900,8 @@ class RestartTest(Base):
         w = self.new(writes=False, switch_files=(path,))
         plan, line = w.prepare_restart('P02'), w._log_or_stop
 
-        def line_then_off(entry, zone):
-            line(entry, zone)
+        def line_then_off(entry, zone, *rest):
+            line(entry, zone, *rest)
             with open(path, 'w', encoding='utf-8') as fh:
                 fh.write('#ZAPTEC_WRITES=1\n')
 

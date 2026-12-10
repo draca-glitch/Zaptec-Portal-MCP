@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from site_data import SECRET, uid  # noqa: E402
 from stub_api import PASSWORD, USER, StubApi  # noqa: E402
-from zaptec_portal import __version__, server  # noqa: E402
+from zaptec_portal import __version__, client, server  # noqa: E402
 
 TOOLS = ['zaptec_installations', 'zaptec_installation', 'zaptec_circuits', 'zaptec_chargers', 'zaptec_status',
          'zaptec_charger_state', 'zaptec_sessions', 'zaptec_usage', 'zaptec_firmware', 'zaptec_write_log']
@@ -37,6 +37,7 @@ class Base(unittest.TestCase):
         self.addCleanup(patcher.stop)
         server.reset()
         self.addCleanup(server.reset)
+        client._SENT_HERE.clear()
 
     def rpc(self, method, **params):
         return server.handle({'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params})
