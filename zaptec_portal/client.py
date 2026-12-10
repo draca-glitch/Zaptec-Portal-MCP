@@ -216,7 +216,7 @@ class Config:
     state_cache: float = 60.0      # seconds the state of a charger is kept
     allow_http: bool = False
     writes: bool = False           # changes may be sent: ZAPTEC_WRITES=1 in a settings file, never the environment
-    verify: float = 45.0           # seconds a charger is watched after a restart was accepted
+    verify: float = 150.0          # seconds a charger is watched after a restart was accepted
     log: str = '~/' + LOG_FILE     # every change is written here before it is sent
     switch_files: tuple = ()       # the files ZAPTEC_WRITES is read from again whenever a change is asked for
 
@@ -339,7 +339,7 @@ def load_config(settings_file=None, secrets_file=None, environ=None):
         cache_dir=values.get('ZAPTEC_CACHE_DIR') or os.path.join(home, CACHE_DIR),
         list_cache=_seconds(values, 'ZAPTEC_LIST_CACHE', 3600), state_cache=_seconds(values, 'ZAPTEC_STATE_CACHE', 60),
         allow_http=values.get('ZAPTEC_ALLOW_HTTP') == '1', writes=_switch((secrets_path, settings_path)),
-        verify=_seconds(values, 'ZAPTEC_VERIFY', 45), log=values.get('ZAPTEC_WRITE_LOG') or os.path.join(home, LOG_FILE),
+        verify=_seconds(values, 'ZAPTEC_VERIFY', 150), log=values.get('ZAPTEC_WRITE_LOG') or os.path.join(home, LOG_FILE),
         switch_files=(secrets_path, settings_path))
 
 

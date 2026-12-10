@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 (2026-12-10)
+
+- **A restarted charger is watched for 150 seconds by default** (`ZAPTEC_VERIFY`, was 45). The
+  one real restart showed its new start 118 seconds after the send, so 45 seconds always ended
+  with "not seen". An MCP client that gives a tool less than that still gets the accepted
+  restart; pass a smaller `wait` there, or 0, and read the charger's state afterwards.
+
 ## 0.2.0 (2026-12-10)
 
 The first change to the site: a charger can be restarted. Everything else still only reads.

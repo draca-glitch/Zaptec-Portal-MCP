@@ -168,7 +168,8 @@ This is how one restart goes:
    moment. If the outcome cannot be written to the log, the error or the result says so; the log
    then still says `sending` for that try.
 7. **The charger is watched** after an accepted restart, every 15 seconds for up to
-   `ZAPTEC_VERIFY` seconds (45 unless set, because many MCP clients wait 60 seconds for a tool).
+   `ZAPTEC_VERIFY` seconds (150 unless set: a Zaptec Pro took about two minutes to report its new
+   start. A client that gives a tool less time than that needs a smaller `wait`).
    A look does not wait for a busy service and makes no login, and none is begun more than a
    second after the wait is over; one that has begun can take as long as one request
    (`ZAPTEC_TIMEOUT`). `seen: true` means that after the send the charger reported an uptime
@@ -300,8 +301,8 @@ Not proven on a live service:
 - **The restart, beyond one run.** One restart has been sent to a real charger (a Zaptec Pro,
   through the MCP server, 10 December 2026): the preview named it, Zaptec answered the command
   with a yes that held nothing, and the charger reported its new start 118 seconds after the
-  send. So the 45 seconds of `ZAPTEC_VERIFY` are too short to see a Pro come back: give
-  `wait` 150 or more, or set `ZAPTEC_VERIFY`, where the client allows a tool that long. A
+  send. That one run is where the 150 seconds of `ZAPTEC_VERIFY` come from; other charger
+  models and slower connections have not been timed. A
   refused command (Zaptec's code 528, from its documentation), a lost answer and a yes that
   holds more than nothing have only met the stand-in. Should a yes be something other than
   nothing, an empty JSON object or a JSON object with only a `Code` from 200 to 299 and words,

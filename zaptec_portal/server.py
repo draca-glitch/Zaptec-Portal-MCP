@@ -206,7 +206,7 @@ TOOLS = [
      'stands in a settings file of the program.',
      {'charger': {'type': 'string', 'description': 'Name of the charger, its serial number (device id) or its id, in full.'},
       'confirm_token': {'type': 'string', 'description': 'The token of the preview, to send the restart the user said yes to.'},
-      'wait': {'type': 'number', 'description': 'Seconds to watch the charger afterwards (default: ZAPTEC_VERIFY of the settings, 45 unless set; 0 = do not watch; at most 600).'}},
+      'wait': {'type': 'number', 'description': 'Seconds to watch the charger afterwards (default: ZAPTEC_VERIFY of the settings, 150 unless set: a Zaptec Pro took about two minutes to report its new start; 0 = do not watch; at most 600).'}},
      ['charger'], t_restart_charger),
     ('zaptec_write_log', 'What was sent from this program to change the site, oldest first: each restart with its time, the charger and '
      'how it went (sending, accepted, refused, unknown, not_sent, seen, not_seen). A line that says sending with nothing after it is an outcome '

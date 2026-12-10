@@ -2336,7 +2336,7 @@ class ConfigTest(unittest.TestCase):
 
     def test_changes_are_switched_on_in_a_file_and_never_by_the_environment(self):
         self.write('secrets.env', 'ZAPTEC_USER=a@example.com\nZAPTEC_PASSWORD=p\n')
-        self.assertEqual((self.load().writes, self.load().verify), (False, 45.0))
+        self.assertEqual((self.load().writes, self.load().verify), (False, 150.0))
         self.assertFalse(self.load(ZAPTEC_WRITES='1').writes)
         self.assertEqual(self.load().log, os.path.join(self.tmp.name, '.local', 'state', 'zaptec-portal', 'writes.jsonl'))
         self.write('settings.env', 'ZAPTEC_WRITES=1\nZAPTEC_VERIFY=45\nZAPTEC_WRITE_LOG=/somewhere/else.jsonl\n', mode=0o644)
