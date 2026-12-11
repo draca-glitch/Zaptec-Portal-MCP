@@ -51,7 +51,8 @@ class ToolsTest(Base):
     def test_the_tools_there_are_and_which_only_read(self):
         tools = self.rpc('tools/list')['tools']
         self.assertEqual(sorted(t['name'] for t in tools), sorted(TOOLS + ['zaptec_restart_charger', 'zaptec_pause_charging',
-                                                                    'zaptec_resume_charging', 'zaptec_set_available_current']))
+                                                                    'zaptec_resume_charging', 'zaptec_set_available_current',
+                                                                    'zaptec_upgrade_firmware', 'zaptec_stop_and_deauthorize', 'zaptec_prioritize_session', 'zaptec_set_charger_limits', 'zaptec_set_installation_settings']))
         for t in tools:
             if t['name'] in TOOLS:
                 self.assertEqual(t['annotations'], {'readOnlyHint': True, 'destructiveHint': False, 'idempotentHint': True, 'openWorldHint': True})

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.4.0 (2026-12-11)
+
+Five more changes to the site, the rest of what Zaptec's published API lets an owner change. Each
+is made as the four before: off unless `ZAPTEC_WRITES=1`, a preview, a plan good once, a line in
+the log before the one request, an unclear answer reported as unknown. None of the five has been
+sent to a real charger.
+
+- **`zaptec_stop_and_deauthorize`** (command 10001): ends a charge and its authorization. Only for
+  a charger with a car connected. A fault as the answer is an unknown outcome, since other clients
+  report that Zaptec answers this command with one and carries it out.
+- **`zaptec_upgrade_firmware`** (command 200): only for a charger no car is connected to. The
+  watch looks for another firmware version.
+- **`zaptec_prioritize_session`**: at least 6 to 32 A on one or three phases for the session that
+  runs at a charger. Sent for the session the preview showed. Nothing is read back.
+- **`zaptec_set_charger_limits`**: maximum and minimum current, the most phases, offline current
+  and phases, meter interval. The preview passes on Zaptec's own advice against setting the
+  maximum and the minimum. The three currents are read back.
+- **`zaptec_set_installation_settings`**: the three-to-one phase switch current and the minimum
+  power when offline. Read back. Not counted toward the 15 minutes of the available current.
+- Command line: `zaptec upgrade`, `deauthorize`, `priority`, `limits`, `settings`, each showing
+  what would be sent unless `--send` is given.
+- The log of changes has the events `upgrade`, `deauthorize`, `priority`, `limits` and `settings`,
+  the last three with what was set.
+- A note about an earlier try in a preview now names the change in full ("The pause of charging
+  at this charger was sent from here at ...").
+
 ## 0.3.1 (2026-12-10)
 
 The 15-minute rule for the available current, made to hold where it did not.

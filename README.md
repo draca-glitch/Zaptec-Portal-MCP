@@ -9,11 +9,13 @@ Unofficial: not made by, endorsed by or supported by Zaptec. It talks to the Zap
 the API Zaptec publishes at <https://docs.zaptec.com> and nothing else. No call is taken from the
 portal or the app.
 
-**It reads, and it can make four changes:** restart a charger, pause a charge, resume a paused
-charge, and set the available current of an installation. All four are switched off until you
-switch them on, and each is shown before it is sent: see
-[Restarting a charger](#restarting-a-charger) and
-[Pausing, resuming and the available current](#pausing-resuming-and-the-available-current).
+**It reads, and it can make nine changes:** restart a charger, pause a charge, resume a paused
+charge, stop and deauthorize a charge, have a charger upgrade its firmware, give a session a
+priority, set limits of one charger, and set the available current and two settings of an
+installation. All nine are switched off until you switch them on, and each is shown before it is
+sent: see [Restarting a charger](#restarting-a-charger),
+[Pausing, resuming and the available current](#pausing-resuming-and-the-available-current) and
+[The other changes](#the-other-changes).
 What it does not do is under [Not built](#not-built).
 
 Python 3.9 or later, standard library only.
@@ -35,9 +37,14 @@ Python 3.9 or later, standard library only.
 | `zaptec_pause_charging` | Pauses the charge at one charger that is charging. Without `confirm_token` it only shows what would be sent |
 | `zaptec_resume_charging` | Lets a paused charge go on. Without `confirm_token` it only shows what would be sent |
 | `zaptec_set_available_current` | Sets the amperes the chargers of an installation may draw together. Without `confirm_token` it only shows what would be sent |
+| `zaptec_stop_and_deauthorize` | Ends the charge at one charger and takes its authorization away. Without `confirm_token` it only shows what would be sent |
+| `zaptec_upgrade_firmware` | Tells one charger no car is connected to to upgrade its firmware. Without `confirm_token` it only shows what would be sent |
+| `zaptec_prioritize_session` | Gives the session at one charger current before the others. Without `confirm_token` it only shows what would be sent |
+| `zaptec_set_charger_limits` | Sets limits of one charger: maximum and minimum current, phases, offline values, meter interval. Without `confirm_token` it only shows what would be sent |
+| `zaptec_set_installation_settings` | Sets the three-to-one phase switch current and the minimum power when offline. Without `confirm_token` it only shows what would be sent |
 | `zaptec_write_log` | What was sent from here to change the site, and how each went |
 
-The four tools that change things are marked for the client as such, the other ten as read-only.
+The nine tools that change things are marked for the client as such, the other ten as read-only.
 A call with an argument the tool does not have is an error and runs nothing, so a misspelt
 `confirm_token` is not taken for a call without one.
 
@@ -91,12 +98,16 @@ zaptec restart P01                  # shows what a restart would do, sends nothi
 zaptec restart P01 --send           # shows it, asks for a typed yes, then sends
 zaptec pause P01                    # the same two steps for a pause, and for: zaptec resume P01
 zaptec current 32                   # what setting the available current to 32 A would do; --send to send
+zaptec upgrade P02                  # the same two steps for a firmware upgrade, and for: zaptec deauthorize P01
+zaptec priority P01 10 --phases 3   # at least 10 A on three phases for the session at P01
+zaptec limits P01 --max-current 10 --offline-phases auto
+zaptec settings --phase-switch-current 8 --minimum-power-when-offline on
 zaptec log                          # what was sent from here
 zaptec forget                       # drop the kept login token
 ```
 
 Answers are JSON. An error is one line on stderr and exit code 1; a mistyped command gets the
-usage text and exit code 2. A change (restart, pause, resume, current) that was sent and whose
+usage text and exit code 2. A change that was sent and whose
 outcome is unknown ends with exit code 3, a fault in the program itself with 4, an interrupt
 (Ctrl-C) with 130. An interrupt while the answer to a change is awaited is the unknown outcome,
 exit code 3, and one during the watch or the read-back after it still gives the result, exit
@@ -285,6 +296,43 @@ installation is read once more, and seen says whether it shows the new value.
   old value still stands is reported as accepted and not seen, with a note.
 - The maximum current of the installation is not changed from here.
 
+## The other changes
+
+Five more, added in 0.4.0. Each is made as the ones above: off unless `ZAPTEC_WRITES=1` stands in
+a settings file, a preview first, a plan that is good once for ten minutes, the charger or the
+installation read again before the send, a line in the log before the request, one request, and
+an answer that is not a clear yes reported as an unknown outcome. None of the five has been sent
+to a real charger: what Zaptec answers to them is known from its description only.
+
+- **Stop and deauthorize** (`zaptec_stop_and_deauthorize`, Zaptec's command 10001) ends a charge
+  and takes its authorization away. Only a charger with a car connected gets a preview. Other
+  clients of Zaptec report that this command is answered with a fault and carried out all the
+  same: here that is an unknown outcome, and the state of the charger says what happened. Where
+  charging needs no authorization, what the charger does next is not documented; a pause is the
+  known way to stop a charge there.
+- **Firmware upgrade** (`zaptec_upgrade_firmware`, command 200). Zaptec decides which version a
+  charger gets and whether it gets one. The charger restarts in it, so only a charger no car is
+  connected to gets a preview. The watch looks for another version; an upgrade usually takes
+  longer than the watch. Whether an owner login may send it is not known.
+- **Session priority** (`zaptec_prioritize_session`) gives the session that runs at a charger at
+  least so many amperes (6 to 32) on one or three phases, before the sessions without a priority.
+  The others share what is left and may get none, and Zaptec does not check that the installation
+  has that much to give. It is sent for the session the preview showed: another session at the
+  charger by then needs a new preview. Nothing is read back: the allocated current in the state
+  of the charger is the sign. How a priority is taken back is not documented.
+- **Limits of a charger** (`zaptec_set_charger_limits`): maximum and minimum current (0 to 32 A),
+  the most phases (1 or 3), the offline current (0 to 32 A, or -1 for Zaptec's own choice), the
+  offline phases (`auto`, `1`, `2`, `3`, `all`) and the seconds between meter values. Zaptec says
+  the maximum and the minimum current should generally not be set, since they override its load
+  balancing; the preview says so. The three currents are read back from what the charger reports;
+  the others cannot be.
+- **Settings of an installation** (`zaptec_set_installation_settings`): the current below which a
+  three-phase charge is moved to one phase, and whether a charger that is offline gives only its
+  minimum current. Read back from the installation. It goes through the same call as the
+  available current and is not counted toward its 15 minutes.
+
+Locking the cable is not among them: Zaptec's published API has no call for it.
+
 ## How it treats Zaptec's service
 
 Zaptec publishes [usage guidelines](https://docs.zaptec.com/docs/api-usage-guidelines) and a
@@ -410,8 +458,9 @@ the content: the content may be something that should not be shown.
 
 ## Not built
 
-- Any other change to the installation: starting or deauthorizing a charge, a firmware upgrade,
-  the available current per phase, the maximum current, charger settings, session priority.
+- What Zaptec's published API has no call for: starting a charge, locking the cable, users and
+  charge cards, alerts, switching automatic firmware updates on.
+- The available current per phase and the maximum current of an installation.
 - Live updates through Zaptec's message subscriptions.
 - The authorization modes of the Integrations API.
 - The older charge-history call. Zaptec removes it on 1 January 2027; sessions come from the

@@ -140,12 +140,12 @@ class PauseTest(Changes):
             self.w.pause(self.w.prepare_pause('P01'))
         plan = self.w.prepare_pause('P01')
         self.assertEqual(plan['earlier']['state'], 'unknown')
-        self.assertRegex(' '.join(plan['notes']), 'A pause .* unknown')
+        self.assertRegex(' '.join(plan['notes']), 'pause of charging .* unknown')
         self.assertNotIn('earlier', self.w.prepare_restart('P01'))      # a restart is told of restarts
 
-    def test_only_the_three_commands_leave(self):
+    def test_only_the_commands_of_this_program_leave(self):
         token = self.w._bearer()
-        for number in (200, 10001, 501, '506', True):
+        for number in (201, 10000, 501, 502, 708, '506', True):
             with self.subTest(number=number), self.assertRaisesRegex(ZaptecError, 'does not send'):
                 self.w._send_command(uid(102), number, token, {'event': 'other'}, None, 'the other')
         self.assertEqual(self.commands_sent(), [])
@@ -1004,7 +1004,8 @@ class ToolTest(test_server.RestartToolTest):
 
     def test_the_tools_that_change_things_are_marked(self):
         tools = {t['name']: t for t in self.rpc('tools/list')['tools']}
-        changing = ['zaptec_restart_charger', 'zaptec_pause_charging', 'zaptec_resume_charging', 'zaptec_set_available_current']
+        changing = ['zaptec_restart_charger', 'zaptec_pause_charging', 'zaptec_resume_charging', 'zaptec_set_available_current',
+                    'zaptec_upgrade_firmware', 'zaptec_stop_and_deauthorize', 'zaptec_prioritize_session', 'zaptec_set_charger_limits', 'zaptec_set_installation_settings']
         self.assertEqual(sorted(n for n, t in tools.items() if not t['annotations']['readOnlyHint']), sorted(changing))
         for name in changing:
             self.assertEqual(tools[name]['annotations'], {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False, 'openWorldHint': True})

@@ -79,6 +79,12 @@ class StubApi:
         self._restarting = {}         # charger id -> when its new uptime shows
         self.command_lag = 5          # seconds until a pause or a resume shows in the state; None: never
         self._turning = {}            # charger id -> (when it shows, the command)
+        self.upgrade_lag = 30         # seconds until a firmware upgrade shows in the state; None: never
+        self.upgrade_version = '9.9.9.9'
+        self.charger_updates = []     # (charger id, body) of every update of a charger that was taken
+        self.charger_update_sticks = True
+        self.priorities = []          # (session id, body) of every priority that was taken
+        self.change_answers = []      # answers for the next update of a charger or priority of a session
         self.updates = []             # (installation id, body) of every update that was taken
         self.update_answers = []      # answers for the next update calls, or 'drop'
         self.update_sticks = True     # False: the update is answered with a yes and changes nothing
@@ -182,6 +188,10 @@ class StubApi:
                     raise Refuse(500, 'DeviceCommandRejected', 'The charger is not in a state that takes this command.', code=528)
                 if self.command_lag is not None:
                     self._turning[parts[1]] = (self.clock() + datetime.timedelta(seconds=self.command_lag), parts[3])
+            if parts[3] == '200' and self.upgrade_lag is not None:
+                self._turning[parts[1]] = (self.clock() + datetime.timedelta(seconds=self.upgrade_lag), '200')
+            if parts[3] == '10001' and self.command_lag is not None:
+                self._turning[parts[1]] = (self.clock() + datetime.timedelta(seconds=self.command_lag), '10001')
             self.commands.append((parts[1], int(parts[3])))
             if parts[3] == '102' and self.restart_lag is not None:
                 self._restarting[parts[1]] = self.clock() + datetime.timedelta(seconds=self.restart_lag)
@@ -204,6 +214,33 @@ class StubApi:
                 for k in phases:
                     if k in body:
                         row[k] = float(body[k])
+                if 'threeToOnePhaseSwitchCurrent' in body:
+                    row['threeToOnePhaseSwitchCurrent'] = float(body['threeToOnePhaseSwitchCurrent'])
+                if 'minPowerOfflineMode' in body:
+                    row['propertyIsMinimumPowerOfflineMode'] = body['minPowerOfflineMode']
+            return ''
+        if method == 'POST' and len(parts) == 3 and parts[0] == 'chargers' and parts[2] == 'update':
+            if parts[1] not in self.site['states']:
+                raise Refuse(404, 'Not Found', 'Charger not found.')
+            shows = {'maxChargeCurrent': 510, 'minChargeCurrent': 511, 'offlineChargeCurrent': 523}
+            known = tuple(shows) + ('maxChargePhases', 'offlineChargePhase', 'meterValueInterval')
+            if not isinstance(body, dict) or not body or any(k not in known for k in body):
+                raise Refuse(400, 'Bad Request', 'One or more of the documented fields.')
+            self.charger_updates.append((parts[1], body))
+            if self.charger_update_sticks:
+                rows, at = self.site['states'][parts[1]], self.clock().astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+                new = {shows[k]: format(v, 'g') for k, v in body.items() if k in shows}
+                rows[:] = [r for r in rows if r['stateId'] not in new]
+                rows.extend({'chargerId': parts[1], 'stateId': k, 'stateName': None, 'valueAsString': v, 'timestamp': at} for k, v in new.items())
+            return ''
+        if method == 'POST' and len(parts) == 3 and parts[0] == 'session' and parts[2] == 'priority':
+            live = {r['valueAsString'] for rows in self.site['states'].values() for r in rows if r['stateId'] == 721}
+            if parts[1] not in live:
+                raise Refuse(404, 'Not Found', 'Session not found.')
+            if (not isinstance(body, dict) or set(body) != {'prioritizedPhases', 'prioritizedCurrent'}
+                    or body['prioritizedPhases'] not in (1, 3)):
+                raise Refuse(400, 'Bad Request', 'Phases and current.')
+            self.priorities.append((parts[1], body))
             return ''
         if method == 'GET' and parts == ['sessions', 'archived']:
             return self._archived(query, one)
@@ -219,7 +256,8 @@ class StubApi:
         if turn is not None and self.clock() >= turn[0]:
             del self._turning[cid]
             rows, at = self.site['states'][cid], turn[0].astimezone(UTC).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
-            new = {710: '5', 718: '1', 513: '0'} if turn[1] == '506' else {710: '3', 718: '0', 513: '7360'}
+            new = {'506': {710: '5', 718: '1', 513: '0'}, '507': {710: '3', 718: '0', 513: '7360'},
+                   '200': {911: self.upgrade_version}, '10001': {710: '2', 513: '0'}}[turn[1]]
             rows[:] = [r for r in rows if r['stateId'] not in new]
             rows.extend({'chargerId': cid, 'stateId': k, 'stateName': None, 'valueAsString': v, 'timestamp': at} for k, v in new.items())
         due = self._restarting.get(cid)
@@ -339,7 +377,7 @@ class StubApi:
                 if stub.fail:
                     return self._spoiled(stub.fail.pop(0))
                 spoil = (stub.command_answers if '/sendCommand/' in url.path
-                         else stub.update_answers if method == 'POST' and url.path.endswith('/update') else None)
+                         else stub.update_answers if method == 'POST' and url.path.endswith(('/update', '/priority')) else None)
                 if spoil:
                     answer = spoil.pop(0)
                     if answer == 'drop':

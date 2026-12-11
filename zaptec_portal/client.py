@@ -104,26 +104,48 @@ VERIFY_STEP = 15.0        # seconds between two looks at a charger that was told
 LOOK_LATE = 1.0           # a look that would start more than this after the wait is over is not made
 MAX_VERIFY = 600.0        # the longest a charger is watched after a restart
 LOG_TAIL = 256 * 1024     # bytes at the end of the log of changes that are read: the newest entries
-LOG_KEYS = ('at', 'user', 'event', 'id', 'charger', 'charger_id', 'device_id', 'installation', 'installation_id', 'amps', 'state',
+LOG_KEYS = ('at', 'user', 'event', 'id', 'charger', 'charger_id', 'device_id', 'installation', 'installation_id', 'amps', 'set', 'state',
             'answer', 'error', 'waited_s')
 EARLIER_HOURS = 24        # how long the next preview mentions a restart that was sent from here
 PREVIEW_LIFE = 600.0      # seconds a preview is good for the send it describes
 NO_REASON = 'no reason given'
 LOOK_LATER = ('Do not send it again: read the state of the charger in a while, an uptime that began again says it '
               'restarted.')
-RESTART, PAUSE, RESUME = 102, 506, 507     # the command numbers are Zaptec's
-COMMANDS = {'restart': RESTART, 'pause': PAUSE, 'resume': RESUME}
+RESTART, PAUSE, RESUME, UPGRADE, DEAUTHORIZE = 102, 506, 507, 200, 10001     # the command numbers are Zaptec's
+COMMANDS = {'restart': RESTART, 'pause': PAUSE, 'resume': RESUME, 'upgrade': UPGRADE, 'deauthorize': DEAUTHORIZE}
 AFTERWARDS = {            # what to do about a change nobody knows the outcome of
     'restart': LOOK_LATER,
     'pause': 'Do not send it again: read the state of the charger in a while, a final stop that is set says it was paused.',
     'resume': 'Do not send it again: read the state of the charger in a while, a final stop that is no longer set says it was resumed.',
-    'current': 'Do not send it again: read the installation in a while, its available current says whether it was done.'}
-WHAT = {'restart': 'the restart of {}', 'pause': 'the pause of charging at {}', 'resume': 'the resume of charging at {}'}
-DONE = {'restart': 'restarted', 'pause': 'been paused', 'resume': 'been resumed'}
+    'upgrade': 'Do not send it again: read the firmware of the charger in a while, a new version says it was upgraded.',
+    'deauthorize': 'Do not send it again: read the state of the charger in a while, a charger that no longer charges says it was done.',
+    'current': 'Do not send it again: read the installation in a while, its available current says whether it was done.',
+    'priority': 'Do not send it again: read the state of the charger in a while, its allocated current says whether it was done.',
+    'limits': 'Do not send it again: read the state of the charger in a while (all observations), its limits say whether it was done.',
+    'settings': 'Do not send it again: read the installation in a while, its settings say whether it was done.'}
+WHAT = {'restart': 'the restart of {}', 'pause': 'the pause of charging at {}', 'resume': 'the resume of charging at {}',
+        'upgrade': 'the firmware upgrade of {}', 'deauthorize': 'the stop and deauthorization of the charge at {}'}
+DONE = {'restart': 'restarted', 'pause': 'been paused', 'resume': 'been resumed', 'upgrade': 'been upgraded',
+        'deauthorize': 'been stopped'}
 SIGNS = {                 # what a charger shows after a change: in full, in short, and the key of the time in the result
     'restart': ('a new start (an uptime that began again)', 'a new start', 'restarted_at'),
     'pause': ('the stop (a final stop that is set)', 'the stop', 'paused_at'),
-    'resume': ('that the stop was lifted (a final stop that is no longer set)', 'the stop being lifted', 'resumed_at')}
+    'resume': ('that the stop was lifted (a final stop that is no longer set)', 'the stop being lifted', 'resumed_at'),
+    'upgrade': ('another firmware version', 'another firmware version', 'upgraded_at'),
+    'deauthorize': ('that it no longer charges', 'the charge ending', 'stopped_at')}
+CHANGE_COMMANDS = ('restart', 'pause', 'resume', 'current', 'upgrade', 'deauthorize', 'priority', 'limits', 'settings')
+STOPS = ('pause', 'resume')   # the commands a final stop is the sign of
+TOP_CHARGER = 32          # amperes: the most Zaptec takes as a current of one charger
+PRIORITY_PHASES = (1, 3)  # Zaptec's MaxPhase
+OFFLINE_PHASES = {'auto': 0, '1': 1, '2': 2, '3': 4, 'all': 7}       # Zaptec's Phases: a set of bits, none = it chooses itself
+MAX_METER_INTERVAL = 86400
+LIMITS = {                # a limit of one charger: (Zaptec's name for it in the update, the observation that shows it)
+    'max_current_a': ('maxChargeCurrent', 510), 'min_current_a': ('minChargeCurrent', 511), 'max_phases': ('maxChargePhases', None),
+    'offline_current_a': ('offlineChargeCurrent', 523), 'offline_phases': ('offlineChargePhase', None),
+    'meter_interval_s': ('meterValueInterval', None)}
+SETTINGS = {              # a setting of an installation: (Zaptec's name for it in the update, the key that shows it in the details)
+    'phase_switch_current_a': ('threeToOnePhaseSwitchCurrent', 'three_to_one_phase_switch_current_a'),
+    'minimum_power_when_offline': ('minPowerOfflineMode', 'minimum_power_when_offline')}
 CURRENT_GAP = 900.0       # seconds between two changes of the available current of one installation: Zaptec asks for that
 HELD = frozenset({errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES})     # what a lock that someone else holds fails with
 LOCK_BYTE = 2 ** 31 - 2   # where msvcrt's lock sits in the log: past anything a log grows to, so no read of it is kept out
@@ -131,7 +153,7 @@ SETTLED = ('disconnected', 'connected, waiting', 'connected, finished')     # mo
 LOW_CURRENT = 6           # amperes below which no car charges
 ACCEPTED = (200, 201, 202, 204)
 REJECTED = 528            # Zaptec's number for a command the charger turned down, as a status or in the answer
-FIRMWARE, UPTIME, FINAL_STOP = 911, 820, 718
+FIRMWARE, UPTIME, FINAL_STOP, MODE = 911, 820, 718, 710
 
 INSTALLATION_TYPES = {0: 'Pro', 1: 'Smart'}
 NETWORKS = {0: 'Unknown', 1: 'IT_1_Phase', 2: 'IT_3_Phase', 3: 'TN_1_Phase', 4: 'TN_3_Phase'}
@@ -759,6 +781,16 @@ def _turned(command, before, after, sent_at):
     proves nothing."""
     if command == 'restart':
         return _restarted(before, after, sent_at)
+    if command in ('upgrade', 'deauthorize'):
+        # an upgrade shows as another version, a stop as a mode that no longer says charging: each a
+        # value the charger reported anew, later than the one the look before the send had
+        number = FIRMWARE if command == 'upgrade' else MODE
+        (was, was_at), (now, now_at) = _observed(before, number), _observed(after, number)
+        if not was or not now or now == was or now_at is None or (was_at is not None and now_at <= was_at):
+            return None
+        if command == 'deauthorize' and (_summary(before).get('mode') != 'charging' or _summary(after).get('mode') not in SETTLED):
+            return None
+        return now_at if now_at >= sent_at else True
     (was, was_at), (now, now_at) = _observed(before, FINAL_STOP), _observed(after, FINAL_STOP)
     want = command == 'pause'
     if _flag(was) is want or _flag(now) is not want or (want and _summary(after).get('mode') not in SETTLED):
@@ -788,6 +820,14 @@ def _shows(limits, amps):
     phases = limits.get('available_current_per_phase_a')
     same = lambda v: type(v) in (int, float) and v == amps  # noqa: E731
     return same(limits.get('available_current_a')) and (phases is None or all(same(p) for p in phases))
+
+
+def _same(shown, wanted):
+    """Whether a value the service shows is the value that was asked for: a truth value only as
+    itself, a number as a number."""
+    if type(wanted) is bool or type(shown) is bool:
+        return shown is wanted
+    return type(shown) in (int, float) and type(wanted) in (int, float) and shown == wanted
 
 
 def _shape(summary, stop=False):
@@ -1802,6 +1842,19 @@ class Zaptec:
         with a final stop set), so only such a charger gets a plan."""
         return self._prepare('resume', charger)
 
+    @_guarded
+    def prepare_upgrade(self, charger):
+        """What telling a charger to upgrade its firmware would mean (Zaptec's command 200), as the
+        plan upgrade() takes. Nothing is sent. Only a charger no car is connected to gets a plan."""
+        return self._prepare('upgrade', charger)
+
+    @_guarded
+    def prepare_deauthorize(self, charger):
+        """What stopping and deauthorizing the charge at a charger would mean (Zaptec's command
+        10001), as the plan deauthorize() takes. Nothing is sent. Only a charger with a car
+        connected gets a plan."""
+        return self._prepare('deauthorize', charger)
+
     def _prepare(self, command, charger):
         row = self._charger(charger, partial=False)
         self._still(row)
@@ -1814,15 +1867,32 @@ class Zaptec:
         if command == 'resume' and (now.get('mode'), now.get('final_stop')) != ('connected, finished', True):
             raise ZaptecError(f'{name} is not paused (it is {_shape(now, True)}): Zaptec takes a resume only from a charger '
                               'whose charge was paused, which shows as connected, finished, with a final stop set')
+        if command == 'upgrade' and now.get('mode') != 'disconnected':
+            raise ZaptecError(f'{name} has a car connected or does not say what it is doing (it is {_shape(now)}): a firmware '
+                              'upgrade restarts the charger, so one is sent only to a charger no car is connected to')
+        if command == 'deauthorize' and now.get('mode') not in ('charging', 'connected, waiting', 'connected, finished'):
+            raise ZaptecError(f'{name} has no car connected that Zaptec knows of (it is {_shape(now)}): there is no charge to '
+                              'stop and deauthorize')
         notes = []
         if now.get('online') is False:
-            notes.append(f'Zaptec has this charger as offline: a {command} may not reach it.')
+            notes.append(f'Zaptec has this charger as offline: {"an" if command == "upgrade" else "a"} {command} may not reach it.')
         so_far = f' ({now["session_kwh"]} kWh so far)' if now.get('session_kwh') is not None else ''
         if command == 'pause':
             notes.append(f'A car is charging here{so_far}: a pause stops that, and the car stays connected. Charging starts again '
                          'only when it is resumed, from here or from Zaptec\'s portal or app.')
         elif command == 'resume':
             notes.append('The charge here was paused: a resume lets the car charge again.')
+        elif command == 'upgrade':
+            notes.append(f'The charger runs firmware {now.get("firmware") or "of a version it does not report"}. Zaptec decides '
+                         'which version it gets, and whether it gets one: a charger nothing is offered to stays as it is. An '
+                         'upgrade takes minutes, the charger restarts in it and cannot charge meanwhile.')
+            notes.append('Whether this login may send it is not known before it is tried: Zaptec may ask for the service role.')
+        elif command == 'deauthorize':
+            notes.append(f'A car is connected here{so_far if now.get("mode") == "charging" else ""}: this ends the charge and takes '
+                         'its authorization away. Where charging needs authorization the car must be authorized again to charge; '
+                         'where it needs none, what the charger does next is not documented.')
+            notes.append('Zaptec\'s own clients report that this command is answered with a fault and carried out all the same: '
+                         'such an answer is given here as an unknown outcome.')
         elif now.get('mode') == 'charging':
             notes.append(f'A car is charging here{so_far}: a restart interrupts that.')
         elif now.get('mode') in (None, 'unknown'):
@@ -1831,11 +1901,11 @@ class Zaptec:
             notes.append('A car is connected here.')
         earlier = _earlier(read_log(self.config.log)[0], row['id'], self._clock(), command)
         if earlier and earlier['state'] == 'unknown':
-            notes.append(f'A {command} of this charger was sent from here at {earlier["at"]} and its outcome is unknown: '
+            notes.append(f'{WHAT[command].format("this charger").capitalize()} was sent from here at {earlier["at"]} and its outcome is unknown: '
                          f'it may have {DONE[command]} then.')
         elif earlier:
-            notes.append(f'A {command} of this charger was sent from here at {earlier["at"]} and accepted.')
-        shown_now = ('online', 'mode', 'power_w', 'session_kwh', 'warnings', 'firmware') + (('final_stop',) if command != 'restart' else ())
+            notes.append(f'{WHAT[command].format("this charger").capitalize()} was sent from here at {earlier["at"]} and accepted.')
+        shown_now = ('online', 'mode', 'power_w', 'session_kwh', 'warnings', 'firmware') + (('final_stop',) if command in STOPS else ())
         plan = _clean({
             'command': command, 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'], 'installation': row.get('installation'),
             'read_at': _local(self._clock(), zone), 'now': _clean({k: now.get(k) for k in shown_now}),
@@ -1894,13 +1964,26 @@ class Zaptec:
         everything else."""
         return self._command('resume', plan, wait)
 
+    @_guarded
+    def upgrade(self, plan, wait=None):
+        """Send the firmware upgrade a plan from prepare_upgrade() describes, then look at the
+        charger for up to `wait` seconds for another version to show. An upgrade takes minutes:
+        not seeing it within the wait is the usual case. As restart() in everything else."""
+        return self._command('upgrade', plan, wait)
+
+    @_guarded
+    def deauthorize(self, plan, wait=None):
+        """Send the stop and deauthorization a plan from prepare_deauthorize() describes, then look
+        at the charger for up to `wait` seconds for the charge to end. As restart() in everything else."""
+        return self._command('deauthorize', plan, wait)
+
     def _command(self, command, plan, wait):
         self.writes_on()
         wait = self.config.verify if wait is None else wait
         if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not 0 <= wait <= MAX_VERIFY:
             raise ZaptecError(f'wait is a number of seconds from 0 to {MAX_VERIFY:g}')
         made = self._redeemed(plan, command, command, lambda p: isinstance(p.get('now'), dict))
-        plan, stop = made['plan'], command != 'restart'
+        plan, stop = made['plan'], command in STOPS
         row = next((r for r in self._chargers()[0] if r.get('id') == plan['id']), None)
         if row is None:
             raise ZaptecError('the charger of this plan is not among the chargers this login sees: make a new preview')
@@ -1945,11 +2028,14 @@ class Zaptec:
                     at, waited, looks = None, 0.0, 0
                     out['note'] = ('The charger had reported no uptime before the restart, so a new start cannot be told '
                                    'from here: read its state in a while.')
+                elif command == 'deauthorize' and was.get('mode') != 'charging':
+                    at, waited, looks = None, 0.0, 0
+                    out['note'] = 'The charger was not charging before, so there is no end of a charge to look for: read its state in a while.'
                 else:
                     at, waited, looks = self._watch(row, before, wait, sent_at, command)
                     if at is None and looks:
                         out['note'] = (f'In {waited:g} s the charger did not report {full}. '
-                                       f'That is no proof it did not {command}: read its state in a while.')
+                                       f'That is no proof it has not {DONE[command]}: read its state in a while.')
                     elif at is None:
                         out['note'] = (f'In {waited:g} s the charger could not be read once, so nothing is known of {short}: '
                                        'read its state in a while.')
@@ -1968,9 +2054,10 @@ class Zaptec:
 
     def _send_command(self, cid, number, token, about, zone, what):
         """One command to a charger, sent once; what Zaptec said with its yes comes back. Only a
-        restart, a pause and a resume leave from here."""
+        restart, a pause, a resume, a firmware upgrade and a stop with deauthorization leave from here."""
         if type(number) is not int or number not in COMMANDS.values():
-            raise ZaptecError('this program does not send that command to a charger: only a restart, a pause and a resume')
+            raise ZaptecError('this program does not send that command to a charger: only a restart, a pause, a resume, '
+                              'a firmware upgrade and a stop with deauthorization')
         later = AFTERWARDS[next(k for k, v in COMMANDS.items() if v == number)]
         return self._send(f'/api/chargers/{cid}/sendCommand/{number}', None, token, about, zone, what, later)
 
@@ -2208,6 +2295,339 @@ class Zaptec:
             out['log_problem'] = problem
         return out
 
+    # ---- changes with a body: the priority of a session, the limits of a charger, the settings of an installation
+    def _deliver(self, made, command, path, body, about, zone, name, what, after):
+        """The part every change with a body shares, from the last look to the result: the switch
+        and the age of the preview asked once more, no login, the line before the send, one
+        request, the line after it, and `after()` for what the site shows then (a dict that is
+        added to the result; it may hold seen)."""
+        self.writes_on()
+        if self._ran_out(made):
+            raise ZaptecError(f'the preview ran out while {name} was looked at: nothing was sent. Make a new preview')
+        token = self._bearer(login=False)
+        if token is None:
+            raise ZaptecError(f'the login ran out while {name} was looked at: nothing was sent. Make a new preview')
+        about = {'event': command, 'id': os.urandom(4).hex(), **about}
+        self._log_or_stop({**about, 'state': 'sending'}, zone)
+        off = self.writes_off()
+        if off:
+            problem = self._log_after({**about, 'state': 'not_sent', 'error': 'changes were switched off'}, zone)
+            raise ZaptecError(f'{what} was not sent: changes were switched off while it was prepared. {off}'
+                              + (f'. {problem} For this try it still says sending.' if problem else ''))
+        sent_at = self._clock()
+        answer = self._send(path, body, token, about, zone, what, AFTERWARDS[command], charger=False)
+        out = _clean({'command': command, 'state': 'accepted', 'answer': self._scrub(answer) or None, 'sent_at': _local(sent_at, zone)})
+        problem = None
+        try:                                # the change is a fact by now: nothing that fails from here on may hide it
+            problem = self._log_after(_clean({**about, 'state': 'accepted', 'answer': out.get('answer')}), zone)
+            if problem == LOG_INTERRUPTED:
+                raise KeyboardInterrupt
+            shows = after() or {}
+            out.update(shows)
+            if isinstance(shows.get('seen'), bool):
+                problem = self._log_after({**about, 'state': 'seen' if shows['seen'] else 'not_seen'}, zone) or problem
+        except KeyboardInterrupt:
+            out['note'] = 'The change was accepted. What came after it was interrupted: read it in a while.'
+        except Exception as e:  # noqa: BLE001
+            out['note'] = f'The change was accepted. Reading what it shows afterwards went wrong ({type(e).__name__}): read it in a while.'
+        if problem:
+            out['log_problem'] = problem
+        return out
+
+    def _charger_of(self, made, plan):
+        """The charger of a plan as the kept list and Zaptec have it now: (row, id for a path, zone, name)."""
+        row = next((r for r in self._chargers()[0] if r.get('id') == plan['id']), None)
+        if row is None:
+            raise ZaptecError('the charger of this plan is not among the chargers this login sees: make a new preview')
+        name = row.get('name') or row.get('device_id') or row['id']
+        if any(row.get(k) != made[k] for k in ('name', 'device_id')):
+            raise ZaptecError(f'the charger the preview showed as {plan["charger"]} is {name} at Zaptec by now: make a new preview')
+        self._still(row)                    # a login, when one is due, is made here
+        return row, self._uuid(row['id']), self._zone(row.get('installation_id')), name
+
+    @staticmethod
+    def _said_set(chosen):
+        return ', '.join(f'{k}={json.dumps(v)}' for k, v in sorted(chosen.items()))
+
+    @_guarded
+    def prepare_priority(self, charger, amps, phases=3):
+        """What giving the session that runs at a charger a priority would mean, as the plan
+        set_priority() takes: Zaptec allocates current to a session with a priority before the
+        others, at least `amps` on `phases` (1 or 3) phases. Nothing is sent. Only a charger with
+        a session gets a plan."""
+        row = self._charger(charger, partial=False)
+        self._still(row)
+        zone, name = self._zone(row.get('installation_id')), row.get('name') or row.get('device_id') or row['id']
+        now = _summary(self._look(row))
+        session = _id(now.get('session_id'))
+        if not _is_id(session) or now.get('mode') not in ('charging', 'connected, waiting', 'connected, finished'):
+            raise ZaptecError(f'{name} has no session that Zaptec knows of (it is {_shape(now)}): a priority is given to a session')
+        amps = _plain_amps(amps, TOP_CHARGER)
+        if amps is None or amps < LOW_CURRENT:
+            raise ZaptecError(f'the prioritized current is a number of amperes from {LOW_CURRENT} to {TOP_CHARGER}')
+        if type(phases) is not int or phases not in PRIORITY_PHASES:
+            raise ZaptecError('phases is 1 or 3')
+        notes = ['Zaptec allocates current to this session before the sessions without a priority, at least this much: the other '
+                 'cars at the installation share what is left, and may get none.',
+                 'Zaptec does not check that the installation has that much to give: where it has not, the sessions with a '
+                 'priority are served in the order they came.',
+                 'The priority belongs to this session and ends with it. How one is taken back before that is not documented, '
+                 'and what Zaptec shows of it afterwards is not known: the allocated current in the state of the charger is the sign.']
+        if now.get('online') is False:
+            notes.append('Zaptec has this charger as offline: the change may not reach it.')
+        plan = _clean({'command': 'priority', 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'],
+                       'installation': row.get('installation'), 'read_at': _local(self._clock(), zone),
+                       'now': _clean({k: now.get(k) for k in ('online', 'mode', 'power_w', 'session_kwh', 'allocated_current_a', 'session_id')}),
+                       'set': {'prioritized_current_a': amps, 'phases': phases}, 'notes': notes})
+        return self._previewed(plan, row.get('name'), row.get('device_id'))
+
+    @_guarded
+    def set_priority(self, plan):
+        """Send the priority a plan from prepare_priority() describes: once, for the session the
+        preview showed. A plan is good once, for ten minutes, for the client that made it and as
+        that client gave it."""
+        self.writes_on()
+        made = self._redeemed(plan, 'priority', 'set_priority', lambda p: isinstance(p.get('now'), dict) and isinstance(p.get('set'), dict))
+        plan = made['plan']
+        row, cid, zone, name = self._charger_of(made, plan)
+        chosen = plan['set']
+        amps, phases = chosen.get('prioritized_current_a'), chosen.get('phases')
+        if (set(chosen) != {'prioritized_current_a', 'phases'} or _plain_amps(amps, TOP_CHARGER) != amps or type(amps) not in (int, float)
+                or amps < LOW_CURRENT or type(phases) is not int or phases not in PRIORITY_PHASES):
+            raise ZaptecError('set_priority() takes the plan prepare_priority() gave, as it gave it: make a new preview')
+        was, now = plan['now'], _summary(self._look(row))
+        session = _id(now.get('session_id'))
+        if not _is_id(session) or any(was.get(k) != now.get(k) for k in ('online', 'mode', 'session_id')):
+            raise ZaptecError(f'{name} is not as the preview showed it (it was {_shape(was)}, it is {_shape(now)}, or its session '
+                              'is another one): make a new preview')
+        what = f'the priority of {_amps(amps)} A on {phases} phase{"s" if phases != 1 else ""} for the session at {name}'
+        about = {'charger': name, 'charger_id': row['id'], 'device_id': row.get('device_id'), 'installation': row.get('installation'),
+                 'set': self._said_set(chosen)}
+
+        def after():
+            self._drop('state-' + cid)
+            return {'now': _clean({k: _summary(self._look(row)).get(k) for k in ('mode', 'power_w', 'allocated_current_a', 'session_id')}),
+                    'note': 'Zaptec said yes. Whether the session got the current shows in the allocated current of the charger, '
+                            'which it reports when it changes: read its state in a while.'}
+
+        out = self._deliver(made, 'priority', f'/api/session/{self._uuid(session)}/priority',
+                            {'prioritizedPhases': phases, 'prioritizedCurrent': amps}, about, zone, name, what, after)
+        return {'charger': name, 'device_id': row.get('device_id'), 'id': row['id'], 'session_id': session, 'set': chosen, **out}
+
+    def _limits_now(self, row):
+        """The limits of a charger that its observations show, as numbers."""
+        observations = self._look(row)
+        return _clean({k: _number(_observed(observations, number)[0]) for k, (_, number) in LIMITS.items() if number is not None})
+
+    @staticmethod
+    def _limits(max_current_a=None, min_current_a=None, max_phases=None, offline_current_a=None, offline_phases=None, meter_interval_s=None):
+        """The limits that were named, checked: {our name: value}. A value that is not what Zaptec
+        takes for that limit is an error; None is a limit that was not named."""
+        chosen = {}
+        for key, amps in (('max_current_a', max_current_a), ('min_current_a', min_current_a)):
+            if amps is not None:
+                chosen[key] = _plain_amps(amps, TOP_CHARGER)
+                if chosen[key] is None:
+                    raise ZaptecError(f'{key} is a number of amperes from 0 to {TOP_CHARGER}')
+        if max_phases is not None:
+            if type(max_phases) is not int or max_phases not in PRIORITY_PHASES:
+                raise ZaptecError('max_phases is 1 or 3')
+            chosen['max_phases'] = max_phases
+        if offline_current_a is not None:
+            auto = type(offline_current_a) in (int, float) and offline_current_a == -1
+            chosen['offline_current_a'] = -1 if auto else _plain_amps(offline_current_a, TOP_CHARGER)
+            if chosen['offline_current_a'] is None:
+                raise ZaptecError(f'offline_current_a is a number of amperes from 0 to {TOP_CHARGER}, or -1 to let Zaptec choose')
+        if offline_phases is not None:
+            if type(offline_phases) is not str or offline_phases not in OFFLINE_PHASES:
+                raise ZaptecError(f'offline_phases is one of {", ".join(OFFLINE_PHASES)}')
+            chosen['offline_phases'] = offline_phases
+        if meter_interval_s is not None:
+            if type(meter_interval_s) is not int or not 0 <= meter_interval_s <= MAX_METER_INTERVAL:
+                raise ZaptecError(f'meter_interval_s is a whole number of seconds from 0 to {MAX_METER_INTERVAL}')
+            chosen['meter_interval_s'] = meter_interval_s
+        if not chosen:
+            raise ZaptecError(f'name at least one limit to set: {", ".join(LIMITS)}')
+        low, top = chosen.get('min_current_a'), chosen.get('max_current_a')
+        if low is not None and top is not None and low > top:
+            raise ZaptecError('min_current_a is above max_current_a')
+        return chosen
+
+    @staticmethod
+    def _limits_body(chosen):
+        return {LIMITS[k][0]: OFFLINE_PHASES[v] if k == 'offline_phases' else v for k, v in chosen.items()}
+
+    @_guarded
+    def prepare_limits(self, charger, **limits):
+        """What setting limits of one charger would mean, as the plan set_limits() takes: any of
+        max_current_a, min_current_a, max_phases, offline_current_a, offline_phases and
+        meter_interval_s. Nothing is sent. Zaptec says of the first two that they should generally
+        not be used: they override its load balancing."""
+        unknown = sorted(set(limits) - set(LIMITS))
+        if unknown:
+            raise ZaptecError(f'a charger has no limit {", ".join(unknown)[:100]}. It has: {", ".join(LIMITS)}')
+        chosen = self._limits(**limits)
+        row = self._charger(charger, partial=False)
+        self._still(row)
+        zone, name = self._zone(row.get('installation_id')), row.get('name') or row.get('device_id') or row['id']
+        state = _summary(self._look(row))
+        now = self._limits_now(row)
+        if all(LIMITS[k][1] is not None and type(now.get(k)) in (int, float) and now[k] == v for k, v in chosen.items()):
+            raise ZaptecError(f'{name} already shows {self._said_set(chosen)}: there is nothing to change')
+        notes = []
+        if 'max_current_a' in chosen or 'min_current_a' in chosen:
+            notes.append('Zaptec says the maximum and the minimum current of a charger should generally not be set: they are for '
+                         'an outside system that must override its load balancing, and may cause unexpected behaviour. The '
+                         'available current of the installation is the setting it recommends.')
+        if chosen.get('max_current_a', LOW_CURRENT) < LOW_CURRENT:
+            notes.append(f'Below {LOW_CURRENT} A no car charges: no current is allocated to this charger until the value is raised again.')
+        if 'offline_current_a' in chosen or 'offline_phases' in chosen:
+            notes.append('The offline values say what the charger gives while it cannot reach Zaptec. Zaptec does not check that '
+                         'the offline values of all chargers together stay below the fuse: that is the caller\'s to see to.')
+        if chosen.get('meter_interval_s') == 0:
+            notes.append('An interval of 0 switches the periodic meter values off, which affects session data and signed meter values.')
+        if state.get('mode') == 'charging':
+            notes.append('A car is charging here: a changed limit applies to it at once.')
+        if state.get('online') is False:
+            notes.append('Zaptec has this charger as offline: the change may not reach it.')
+        unseen = sorted(k for k in chosen if LIMITS[k][1] is None)
+        if unseen:
+            notes.append(f'What the charger has as {", ".join(unseen)} is not among what it reports, so neither the value now nor '
+                         'the change can be read back from here.')
+        plan = _clean({'command': 'limits', 'charger': name, 'device_id': row.get('device_id'), 'id': row['id'],
+                       'installation': row.get('installation'), 'read_at': _local(self._clock(), zone),
+                       'now': _clean({'online': state.get('online'), 'mode': state.get('mode'), **now}), 'set': chosen, 'notes': notes})
+        return self._previewed(plan, row.get('name'), row.get('device_id'))
+
+    @_guarded
+    def set_limits(self, plan):
+        """Send the limits a plan from prepare_limits() describes, then read the charger once
+        more: seen says whether it shows the values it reports. As set_priority() in everything else."""
+        self.writes_on()
+        made = self._redeemed(plan, 'limits', 'set_limits', lambda p: isinstance(p.get('now'), dict) and isinstance(p.get('set'), dict))
+        plan = made['plan']
+        row, cid, zone, name = self._charger_of(made, plan)
+        try:
+            chosen = self._limits(**plan['set']) if set(plan['set']) <= set(LIMITS) else None
+        except (ZaptecError, TypeError):
+            chosen = None
+        if chosen is None or _written(chosen) != _written(plan['set']):
+            raise ZaptecError('set_limits() takes the plan prepare_limits() gave, as it gave it: make a new preview')
+        state = _summary(self._look(row))
+        now = _clean({'online': state.get('online'), 'mode': state.get('mode'), **self._limits_now(row)})
+        if _written(now) != _written(plan['now']):
+            raise ZaptecError(f'{name} is not as the preview showed it (it was {_shape(plan["now"])}, it is {_shape(now)}, or one '
+                              'of its limits changed): make a new preview')
+        what = f'the change of the limits of {name} ({self._said_set(chosen)})'
+        about = {'charger': name, 'charger_id': row['id'], 'device_id': row.get('device_id'), 'installation': row.get('installation'),
+                 'set': self._said_set(chosen)}
+
+        def after():
+            self._drop('state-' + cid)
+            shows = self._limits_now(row)
+            told = [k for k in chosen if LIMITS[k][1] is not None]
+            out = {'now': shows}
+            if told:
+                out['seen'] = all(type(shows.get(k)) in (int, float) and shows[k] == chosen[k] for k in told)
+                if not out['seen']:
+                    out['note'] = ('Zaptec said yes, and the charger does not show the new value yet: it reports a limit when '
+                                   'it changes, so read its state in a while.')
+            return out
+
+        out = self._deliver(made, 'limits', f'/api/chargers/{cid}/update', self._limits_body(chosen), about, zone, name, what, after)
+        return {'charger': name, 'device_id': row.get('device_id'), 'id': row['id'], 'set': chosen, **out}
+
+    def _settings_now(self, iid, row):
+        """The settings of an installation as Zaptec has them now, with the check _current_now() makes."""
+        self._current_now(iid, row)
+        details = self._details(iid, False)
+        return _clean({'max_current_a': details.get('max_current_a'), **{k: details.get(shown) for k, (_, shown) in SETTINGS.items()}})
+
+    @staticmethod
+    def _settings(top, phase_switch_current_a=None, minimum_power_when_offline=None):
+        chosen = {}
+        if phase_switch_current_a is not None:
+            chosen['phase_switch_current_a'] = _plain_amps(phase_switch_current_a, top)
+            if chosen['phase_switch_current_a'] is None:
+                raise ZaptecError(f'phase_switch_current_a is a number of amperes from 0 to {top:g}, the maximum current of the installation')
+        if minimum_power_when_offline is not None:
+            if type(minimum_power_when_offline) is not bool:
+                raise ZaptecError('minimum_power_when_offline is true or false')
+            chosen['minimum_power_when_offline'] = minimum_power_when_offline
+        if not chosen:
+            raise ZaptecError(f'name at least one setting to change: {", ".join(SETTINGS)}')
+        return chosen
+
+    @_guarded
+    def prepare_settings(self, installation=None, **settings):
+        """What changing settings of an installation would mean, as the plan set_settings() takes:
+        phase_switch_current_a (the current below which Zaptec moves a three-phase charge to one
+        phase) and minimum_power_when_offline (chargers that cannot reach Zaptec give only their
+        minimum current). Nothing is sent. The installation is read anew."""
+        unknown = sorted(set(settings) - set(SETTINGS))
+        if unknown:
+            raise ZaptecError(f'an installation has no setting {", ".join(unknown)[:100]} here. It has: {", ".join(SETTINGS)}')
+        row = self._installation(installation)
+        iid, zone, name = self._uuid(row['id']), self._zone(row['id']), row.get('name') or row['id']
+        now = self._settings_now(iid, row)
+        top = _number(now.get('max_current_a'))
+        if top is None or top <= 0:
+            raise ZaptecError(f'Zaptec does not say the maximum current of {name}: no setting is changed without it')
+        chosen = self._settings(top, **settings)
+        if all(_same(now.get(k), v) for k, v in chosen.items()):
+            raise ZaptecError(f'{name} already has {self._said_set(chosen)}: there is nothing to change')
+        notes = []
+        if 'phase_switch_current_a' in chosen:
+            notes.append('Below this current per phase Zaptec moves a car that charges on three phases to one phase, so that it '
+                         'can go on charging with little current available. It applies to every charger of the installation.')
+        if 'minimum_power_when_offline' in chosen:
+            notes.append('With this on, a charger that cannot reach Zaptec gives only its minimum current; with it off, it gives '
+                         'its offline current.')
+        notes.append('This goes through the same call as the available current. Zaptec asks for at most one change of the '
+                     'available current in 15 minutes; this change is not counted toward that from here.')
+        plan = {'command': 'settings', 'installation': name, 'id': row['id'], 'read_at': _local(self._clock(), zone), 'now': now,
+                'set': chosen, 'notes': notes}
+        return self._previewed(plan, row.get('name'))
+
+    @_guarded
+    def set_settings(self, plan):
+        """Send the settings a plan from prepare_settings() describes, then read the installation
+        once more: seen says whether it shows them. As set_priority() in everything else."""
+        self.writes_on()
+        made = self._redeemed(plan, 'settings', 'set_settings', lambda p: isinstance(p.get('now'), dict) and isinstance(p.get('set'), dict))
+        plan = made['plan']
+        row = next((r for r in self._installations()[0] if r.get('id') == plan['id']), None)
+        if row is None:
+            raise ZaptecError('the installation of this plan is not among the installations this login sees: make a new preview')
+        iid, zone, name = self._uuid(row['id']), self._zone(row['id']), row.get('name') or row['id']
+        if row.get('name') != made['name']:
+            raise ZaptecError(f'the installation the preview showed as {plan["installation"]} is {name} at Zaptec by now: make a new preview')
+        now = self._settings_now(iid, row)  # a login, when one is due, is made here
+        try:
+            chosen = self._settings(_number(now.get('max_current_a')) or 0, **plan['set']) if set(plan['set']) <= set(SETTINGS) else None
+        except (ZaptecError, TypeError):
+            chosen = None
+        if chosen is None or _written(chosen) != _written(plan['set']):
+            raise ZaptecError('set_settings() takes the plan prepare_settings() gave, as it gave it: make a new preview')
+        if _written(now) != _written(plan['now']):
+            raise ZaptecError(f'{name} is not as the preview showed it (one of its settings changed): make a new preview')
+        what = f'the change of the settings of {name} ({self._said_set(chosen)})'
+        about = {'installation': name, 'installation_id': row['id'], 'set': self._said_set(chosen)}
+
+        def after():
+            for kept in (f'installation-{iid}', f'installation-{iid}-users', 'installations'):
+                self._drop(kept)
+            shows = self._settings_now(iid, row)
+            seen = all(_same(shows.get(k), v) for k, v in chosen.items())
+            out = {'now': shows, 'seen': seen}
+            if not seen:
+                out['note'] = 'Zaptec said yes, and the installation does not show the new value: read it in a while.'
+            return out
+
+        out = self._deliver(made, 'settings', f'/api/installation/{iid}/update', {SETTINGS[k][0]: v for k, v in chosen.items()},
+                            about, zone, name, what, after)
+        return {'installation': name, 'id': row['id'], 'set': chosen, **out}
+
     def _shows_now(self, iid, row):
         """What an installation shows as its available current after a refused change, in words."""
         try:
@@ -2403,6 +2823,23 @@ def _change_asked(z, args):
     if args.command == 'resume':
         return _asked(z, args, lambda: z.prepare_resume(args.charger), lambda plan: z.resume(plan, wait=args.wait),
                       lambda plan: f'Resume charging at {json.dumps(plan["charger"], ensure_ascii=False)} now?')
+    if args.command in ('upgrade', 'deauthorize'):
+        ask = {'upgrade': 'Tell {} to upgrade its firmware now?', 'deauthorize': 'Stop and deauthorize the charge at {} now?'}[args.command]
+        return _asked(z, args, lambda: getattr(z, 'prepare_' + args.command)(args.charger),
+                      lambda plan: getattr(z, args.command)(plan, wait=args.wait),
+                      lambda plan: ask.format(json.dumps(plan['charger'], ensure_ascii=False)))
+    if args.command == 'priority':
+        return _asked(z, args, lambda: z.prepare_priority(args.charger, args.amps, args.phases), z.set_priority,
+                      lambda plan: (f'Give the session at {json.dumps(plan["charger"], ensure_ascii=False)} a priority of '
+                                    f'{_amps(plan["set"]["prioritized_current_a"])} A on {plan["set"]["phases"]} phase(s) now?'))
+    if args.command == 'limits':
+        named = {k: getattr(args, k) for k in LIMITS if getattr(args, k) is not None}
+        return _asked(z, args, lambda: z.prepare_limits(args.charger, **named), z.set_limits,
+                      lambda plan: f'Set {Zaptec._said_set(plan["set"])} at {json.dumps(plan["charger"], ensure_ascii=False)} now?')
+    if args.command == 'settings':
+        named = {k: getattr(args, k) for k in SETTINGS if getattr(args, k) is not None}
+        return _asked(z, args, lambda: z.prepare_settings(args.installation, **named), z.set_settings,
+                      lambda plan: f'Set {Zaptec._said_set(plan["set"])} at {json.dumps(plan["installation"], ensure_ascii=False)} now?')
     return _asked(z, args, lambda: z.prepare_restart(args.charger), lambda plan: z.restart(plan, wait=args.wait),
                   lambda plan: f'Restart {json.dumps(plan["charger"], ensure_ascii=False)} now?')
 
@@ -2424,8 +2861,9 @@ def _shown_here(text):
 
 def _run(argv):
     parser = argparse.ArgumentParser(prog='zaptec', description='Read a Zaptec charging installation through the published API, '
-                                     'and where ZAPTEC_WRITES=1 allows: restart a charger, pause or resume a charge, set the '
-                                     'available current of an installation.')
+                                     'and where ZAPTEC_WRITES=1 allows: restart a charger, pause, resume or stop a charge, have a charger '
+                                     'upgrade its firmware, give a session a priority, set the limits of a charger, and set the '
+                                     'available current and two settings of an installation.')
     sub = parser.add_subparsers(dest='command', required=True)
     sub.add_parser('installations', help='the installations this login sees')
     one = sub.add_parser('installation', help='one installation with its settings')
@@ -2453,7 +2891,9 @@ def _run(argv):
         else:
             ranged.add_argument('--by', default='user', choices=list(GROUPS))
     for name, text in (('restart', 'restart one charger'), ('pause', 'pause the charge at one charger'),
-                       ('resume', 'resume a charge that was paused')):
+                       ('resume', 'resume a charge that was paused'),
+                       ('upgrade', 'tell one charger to upgrade its firmware'),
+                       ('deauthorize', 'stop the charge at one charger and take its authorization away')):
         again = sub.add_parser(name, help=text + '; only shows what would be sent unless --send is given')
         again.add_argument('charger', help='its name, serial number or id, in full')
         again.add_argument('--send', action='store_true', help='show it, ask on the terminal, then send it')
@@ -2462,9 +2902,31 @@ def _run(argv):
     amps.add_argument('amps', type=float, help='amperes for all phases, from 0 to the maximum current of the installation')
     amps.add_argument('installation', nargs='?')
     amps.add_argument('--send', action='store_true', help='show it, ask on the terminal, then send it')
+    send_help = 'show it, ask on the terminal, then send it'
+    first = sub.add_parser('priority', help='give the session at one charger a priority; only shows what would be sent unless --send is given')
+    first.add_argument('charger', help='its name, serial number or id, in full')
+    first.add_argument('amps', type=float, help='amperes the session gets at least, from 6 to 32')
+    first.add_argument('--phases', type=int, default=3, choices=PRIORITY_PHASES)
+    first.add_argument('--send', action='store_true', help=send_help)
+    limits = sub.add_parser('limits', help='set limits of one charger; only shows what would be sent unless --send is given')
+    limits.add_argument('charger', help='its name, serial number or id, in full')
+    limits.add_argument('--max-current', dest='max_current_a', type=float)
+    limits.add_argument('--min-current', dest='min_current_a', type=float)
+    limits.add_argument('--max-phases', dest='max_phases', type=int, choices=PRIORITY_PHASES)
+    limits.add_argument('--offline-current', dest='offline_current_a', type=float, help='amperes, or -1 to let Zaptec choose')
+    limits.add_argument('--offline-phases', dest='offline_phases', choices=list(OFFLINE_PHASES))
+    limits.add_argument('--meter-interval', dest='meter_interval_s', type=int, help='seconds between meter values')
+    limits.add_argument('--send', action='store_true', help=send_help)
+    settings = sub.add_parser('settings', help='change settings of an installation; only shows what would be sent unless --send is given')
+    settings.add_argument('installation', nargs='?')
+    settings.add_argument('--phase-switch-current', dest='phase_switch_current_a', type=float)
+    settings.add_argument('--minimum-power-when-offline', dest='minimum_power_when_offline', choices=('on', 'off'))
+    settings.add_argument('--send', action='store_true', help=send_help)
     sub.add_parser('log', help='the changes that were sent from here').add_argument('--limit', type=int, default=20)
     sub.add_parser('forget', help='drop the kept login token')
     args = parser.parse_args(argv)
+    if args.command == 'settings' and args.minimum_power_when_offline is not None:
+        args.minimum_power_when_offline = args.minimum_power_when_offline == 'on'
     try:
         z = Zaptec()
         if args.command == 'forget':
@@ -2479,6 +2941,7 @@ def _run(argv):
             'firmware': lambda: z.firmware(args.installation, history=args.history),
             'restart': lambda: _change_asked(z, args), 'pause': lambda: _change_asked(z, args),
             'resume': lambda: _change_asked(z, args), 'current': lambda: _change_asked(z, args),
+            **{name: (lambda: _change_asked(z, args)) for name in ('upgrade', 'deauthorize', 'priority', 'limits', 'settings')},
             'log': lambda: z.write_log(args.limit),
             'state': lambda: z.state(args.charger, everything=args.all),
             'sessions': lambda: z.sessions(args.month, args.since, args.until, args.installation, args.charger, args.limit, args.voided),
@@ -2493,7 +2956,7 @@ def _run(argv):
     except Exception as e:  # noqa: BLE001  a fault of the program itself: still one line, and its own exit code
         print(f'zaptec: a fault in the program itself ({type(e).__name__})', file=sys.stderr)
         return 4
-    _emit(out, must=args.command in ('restart', 'pause', 'resume', 'current') and args.send)
+    _emit(out, must=args.command in CHANGE_COMMANDS and args.send)
     return 0
 
 

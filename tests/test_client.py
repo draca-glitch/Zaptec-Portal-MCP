@@ -1216,10 +1216,10 @@ class RestartTest(Base):
         json.dumps(out, allow_nan=False, ensure_ascii=False).encode('utf-8')
         self.assertEqual([e.get('waited_s') for e in out['entries']], [None, None, None, 12.5])
 
-    def test_no_other_command_than_the_three_leaves(self):
+    def test_no_other_command_than_those_of_this_program_leaves(self):
         token = self.w._bearer()
         with self.assertRaisesRegex(ZaptecError, 'restart'):
-            self.w._send_command(uid(102), 200, token, {'event': 'upgrade'}, None, 'the upgrade')
+            self.w._send_command(uid(102), 201, token, {'event': 'forced'}, None, 'the forced upgrade')
         self.assertEqual(self.commands_sent(), [])
 
     def test_what_zaptec_answered_to_a_yes_is_kept(self):
